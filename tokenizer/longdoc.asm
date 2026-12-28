@@ -4,7 +4,8 @@
 ;   full.tok    rows of 4096, every target sees the whole prefix
 ;   trunc.tok   the same targets in 2048 token windows 256 apart, each window's last
 ;               256 being targets, so a target sees 1792..2047 tokens back
-; score both with bin\train <preset> init=... eval=1 val=<file> val_ctx=4096 / 2048
+; score both with bin\train <preset> init=... eval=1 val=<file> val_ctx= val_rows=
+; (val_rows as printed at the end, the same targets either way)
 ; uses: tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -115,14 +116,14 @@ start:
     call emit_file
     mov rcx, [ndocs]
     call print_dec
-    say " documents: val_batches="
+    say " documents. score them with val_ctx=4096 val_rows="
     mov rcx, [ndocs]
     call print_dec
-    say " at micro 1 ctx 4096 with val_ctx=4096, and val_batches="
+    say " and val_ctx=2048 val_rows="
     mov rcx, [ndocs]
-    imul rcx, NWIN / 2
+    imul rcx, NWIN
     call print_dec
-    say " with val_ctx=2048", 13, 10
+    say 13, 10
     xor ecx, ecx
     call ExitProcess
 .bad:

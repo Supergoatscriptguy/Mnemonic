@@ -41,7 +41,9 @@ e_src   db "no files match ", 0
 e_tok   db "not a .tok file: ", 0
 e_full  db "more documents than the hash set holds", 0
 e_write db "couldn't write", 0
+e_there db "there's already output under that prefix, delete it or pick another", 0
 s_ext   db ".tok", 0
+s_first db "_000.tok", 0
 
 section .bss
 alignb 8
@@ -71,6 +73,21 @@ start:
     mov ecx, 1
     call ExitProcess
 .go:
+    ; old pieces with higher numbers would stay behind and get trained on too
+    lea rcx, [path]
+    mov rdx, [argv+8]
+    call fmt_str
+    mov rcx, rax
+    lea rdx, [s_first]
+    call fmt_str
+    mov byte [rax], 0
+    lea rcx, [path]
+    call file_exists
+    test eax, eax
+    jz .clear
+    lea rcx, [e_there]
+    call fatal
+.clear:
     mov rcx, [argv+16]
     call parse_float
     cvtsd2si rax, xmm0
