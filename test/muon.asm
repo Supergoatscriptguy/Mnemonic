@@ -1,7 +1,7 @@
-; muon=1: one optimizer step on a tiny model from a random gradient, against the same
+; muon=1: two optimizer steps on a tiny model from random gradients, against the same
 ; math on the cpu with every bf16 rounding redone (the matmuls only differ in the
-; order they add). E and the norm weights go through adam as before. then the same
-; step again, bit for bit
+; order they add). E and the norm weights go through adam as before (checked on the
+; first step). then the first step again, bit for bit
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -45,11 +45,19 @@ NBLOCKS equ 7
 
 section .bss
 alignb 16
-hg      resd NP                 ; the gradient
+hg      resd NP                 ; the gradients, hg2 right behind
+hg2     resd NP
 hw0     resd NP                 ; weights before
-hw1     resd NP                 ; after, from the gpu
+hw1     resd NP                 ; after step 1, from the gpu
+hw2     resd NP                 ; after step 2
 hwx     resd NP                 ; after, from the cpu
+hm      resd NP                 ; the cpu's momentum, bf16 values
+hmg     resw NDEC - E           ; the gpu's, muon params only
 hbf     resw NP
+pg      resq 1                  ; the step being redone: its gradient,
+pw      resq 1                  ; the weights it started from,
+pa      resq 1                  ; and what the gpu made of them
+adamon  resd 1
 gx      resd NKMAX
 gy      resd NKMAX
 gr      resd NKMAX
@@ -90,7 +98,7 @@ start:
     mov ecx, 7
     call model_init
 
-    ; a random gradient, the same each time
+    ; two random gradients, the same each time
     lea rcx, [rng]
     mov edx, 5
     call rng_seed
@@ -103,36 +111,26 @@ start:
     lea rax, [hg]
     movss [rax+rbx*4], xmm0
     inc ebx
-    cmp ebx, NP
+    cmp ebx, NP * 2
     jb .g
 
     lea rcx, [hw0]
     call get_w
+    lea rcx, [hg]
+    mov edx, 1
     call gpu_step
     lea rcx, [hw1]
     call get_w
 
+    lea rax, [hg]
+    mov [pg], rax
+    lea rax, [hw0]
+    mov [pw], rax
+    lea rax, [hw1]
+    mov [pa], rax
+    mov dword [adamon], 1
     call reference
-
-    ; muon blocks: |gpu - cpu| / |cpu step|, the worst one
-    xorpd xmm0, xmm0
-    movsd [worst], xmm0
-    xor ebx, ebx
-.blk:
-    imul rax, rbx, 24
-    lea rcx, [blocks]
-    add rcx, rax
-    mov rax, [rcx+8]
-    imul rax, [rcx+16]
-    mov rdx, rax                ; elements
-    mov rcx, [rcx]              ; offset
-    call block_err
-    maxsd xmm0, [worst]
-    movsd [worst], xmm0
-    inc ebx
-    cmp ebx, NBLOCKS
-    jb .blk
-    movsd xmm0, [worst]
+    call worst_block
     ; newton-schulz blows up the accumulation order in the tiny singular values
     close_to 0.0, 2e-2, "muon blocks vs the cpu: worst |diff| / |step|"
 
@@ -172,12 +170,58 @@ start:
     test ebx, ebx
     check z, "the bf16 copy is the new weights rounded"
 
+    ; a second step, so the momentum and its nesterov term are in it
+    lea rcx, [hg2]
+    mov edx, 2
+    call gpu_step
+    lea rcx, [hw2]
+    call get_w
+    lea rax, [hg2]
+    mov [pg], rax
+    lea rax, [hw1]
+    mov [pw], rax
+    lea rax, [hw2]
+    mov [pa], rax
+    mov dword [adamon], 0
+    call reference
+    call worst_block
+    close_to 0.0, 2e-2, "a second step, with momentum in it"
+
+    lea rcx, [hmg]
+    mov rdx, [d_adm]
+    add rdx, E * 2
+    mov r8d, (NDEC - E) * 2
+    call gpu_down
+    xor ecx, ecx
+    xor ebx, ebx                ; values more than one bf16 step apart
+.mc:
+    lea rax, [hmg]
+    movzx eax, word [rax+rcx*2]
+    lea rdx, [hm]
+    mov edx, [rdx+rcx*4+E*4]
+    shr edx, 16
+    sub eax, edx
+    cdq
+    xor eax, edx
+    sub eax, edx
+    cmp eax, 1
+    jbe .mcok
+    inc ebx
+.mcok:
+    inc ecx
+    cmp ecx, NDEC - E
+    jb .mc
+    test ebx, ebx
+    check z, "muon's momentum matches the cpu"
+
     ; and it's deterministic
     mov rcx, [d_params]
     lea rdx, [hw0]
     mov r8d, NP * 4
     call gpu_up
     call model_adam0
+    lea rcx, [hg]
+    mov edx, 1
     call gpu_step
     lea rcx, [hwx]              ; reused, the reference is done with it
     call get_w
@@ -188,18 +232,51 @@ start:
     check e, "the same step twice: the same weights, bit for bit"
     jmp t_done
 
-; upload the gradient and take step 1
+; rcx = the gradient, rdx = the step number
 gpu_step:
-    sub rsp, 40
+    push rbx
+    sub rsp, 32
+    mov rbx, rdx
+    mov rdx, rcx
     mov rcx, [d_grad]
-    lea rdx, [hg]
     mov r8d, NP * 4
     call gpu_up
     lea rcx, [opt]
-    mov edx, 1
+    mov rdx, rbx
     call model_step
     call gpu_sync
-    add rsp, 40
+    add rsp, 32
+    pop rbx
+    ret
+
+; xmm0 = the worst muon block's |gpu - cpu| / |cpu step|
+worst_block:
+    push rbx
+    sub rsp, 32
+    xorpd xmm0, xmm0
+    movsd [worst], xmm0
+    xor ebx, ebx
+.blk:
+    imul rax, rbx, 24
+    lea rcx, [blocks]
+    add rcx, rax
+    mov rax, [rcx+8]
+    imul rax, [rcx+16]
+    mov rdx, rax                ; elements
+    mov rcx, [rcx]              ; offset
+    call block_err
+    movsd xmm1, [worst]
+    ucomisd xmm1, xmm1          ; a nan stays
+    jp .nx
+    maxsd xmm1, xmm0            ; and a new one gets in
+    movsd [worst], xmm1
+.nx:
+    inc ebx
+    cmp ebx, NBLOCKS
+    jb .blk
+    movsd xmm0, [worst]
+    add rsp, 32
+    pop rbx
     ret
 
 ; rcx = host buffer for the weights
@@ -238,7 +315,7 @@ dot:
     jnz .l
     ret
 
-; the whole step into hwx
+; the whole step into hwx, from [pg] and the weights at [pw]
 reference:
     push rbx
     push rsi
@@ -247,7 +324,7 @@ reference:
     ; clip factor from |g|^2, in f32 like the kernel
     xorpd xmm0, xmm0
     xor ecx, ecx
-    lea rax, [hg]
+    mov rax, [pg]
 .n:
     cvtss2sd xmm1, [rax+rcx*4]
     mulsd xmm1, xmm1
@@ -269,7 +346,7 @@ reference:
     pxor xmm1, xmm1
     subss xmm1, xmm0
     movss [nlrwd], xmm1
-    lea rsi, [hw0]
+    mov rsi, [pw]
     lea rdi, [hwx]
     mov ecx, NP
     rep movsd
@@ -285,6 +362,8 @@ reference:
     inc ebx
     cmp ebx, NBLOCKS
     jb .b
+    cmp dword [adamon], 0       ; ref_adam only does step 1
+    je .done
     xor ecx, ecx
     mov rdx, E
     mov r8d, 1                  ; E decays, the norms don't
@@ -293,6 +372,7 @@ reference:
     mov rdx, NP - NDEC
     xor r8d, r8d
     call ref_adam
+.done:
     add rsp, 32
     pop rdi
     pop rsi
@@ -323,7 +403,7 @@ ref_adam:
 .p:
     cmp rbx, rsi
     jae .done
-    lea rax, [hg]
+    mov rax, [pg]
     movss xmm0, [rax+rbx*4]
     mulss xmm0, [coef]          ; g
     cvtsd2ss xmm1, [opt+OP_B1]
@@ -364,8 +444,8 @@ ref_adam:
     pop rbx
     ret
 
-; rcx = offset, rdx = rows, r8 = cols. momentum from zero, newton-schulz, apply.
-; rows r14 = short side, r15 = long side
+; rcx = offset, rdx = rows, r8 = cols. momentum, newton-schulz, apply.
+; r14 = short side, r15 = long side
 ref_block:
     push rbx
     push rsi
@@ -389,19 +469,26 @@ ref_block:
     mov rax, r12
     imul rax, r13
     mov [rsp+32], rax
-    ; x = g + beta g (nesterov, m = g on step 1), then |x|^2
+    ; m = beta m + g (kept in bf16), x = g + beta m from before the rounding, |x|^2
     xorpd xmm3, xmm3
     xor ecx, ecx
 .x:
-    lea rax, [hg]
+    mov rax, [pg]
     lea rax, [rax+rbx*4]
-    movss xmm0, [rax+rcx*4]
-    mulss xmm0, [coef]
-    movss xmm1, [c_beta]
-    vfmadd213ss xmm1, xmm0, xmm0        ; beta g + g
+    movss xmm2, [rax+rcx*4]
+    mulss xmm2, [coef]                  ; g
+    lea r8, [hm]
+    lea r8, [r8+rbx*4]
+    movss xmm1, [r8+rcx*4]
+    movaps xmm0, xmm2
+    vfmadd231ss xmm0, xmm1, [c_beta]
+    movaps xmm4, xmm0
+    call rbf32
+    mov [r8+rcx*4], eax
+    vfmadd231ss xmm2, xmm4, [c_beta]
     lea rax, [gr]
-    movss [rax+rcx*4], xmm1
-    cvtss2sd xmm1, xmm1
+    movss [rax+rcx*4], xmm2
+    cvtss2sd xmm1, xmm2
     mulsd xmm1, xmm1
     addsd xmm3, xmm1
     inc ecx
@@ -609,11 +696,11 @@ block_err:
     xorpd xmm0, xmm0
     xorpd xmm1, xmm1
     lea r8, [rcx*4]
-    lea r9, [hw1]
+    mov r9, [pa]
     add r9, r8
     lea r10, [hwx]
     add r10, r8
-    lea r11, [hw0]
+    mov r11, [pw]
     add r11, r8
     xor ecx, ecx
 .l:
