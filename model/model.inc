@@ -2,7 +2,7 @@
 
 extern model_config, model_setup, model_init, model_cast, model_fwd, model_bwd, model_adam0
 extern model_zero, model_step, model_sort, model_loss, model_summary
-extern mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, lp, d_params, d_bf, d_grad
+extern mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad
 extern d_adm, d_adv, d_logits, d_loss, d_gn
 extern k_f2bf, mm_ref_f, mm_tc_f
 

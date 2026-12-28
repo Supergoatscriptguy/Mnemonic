@@ -68,8 +68,14 @@ ck_save:
     call .arr
     lea rsi, [d_adm]
     call .mom
+    cmp dword [mdl_muon], 0
+    jne .muon_v
     lea rsi, [d_adv]
     call .mom
+    jmp .flush
+.muon_v:
+    call .vmuon
+.flush:
     mov rcx, rbx
     call file_flush
     mov rcx, rbx
@@ -129,6 +135,65 @@ ck_save:
     test eax, eax
     jz .bad
     ret
+.vmuon:                         ; muon's v (E then the norms) spread out to all the
+    sub rsp, 40                 ; params, zeros for the matrices it doesn't have
+    mov rcx, rdi
+    mov rdx, [d_adv]
+    mov r8, [mdl_nv]
+    shl r8, 1
+    cmp dword [mdl_adam16], 0
+    jne .vd
+    shl r8, 1
+.vd:
+    call gpu_down
+    mov r9, [mdl+MD_V]
+    imul r9, [mdl+MD_D]         ; E's count
+    mov rcx, [mdl+MD_NP]
+    sub rcx, [mdl+MD_NDEC]      ; norms: compact [E, nv) to [NDEC, NP)
+.vn:
+    dec rcx
+    js .ve
+    lea rax, [r9+rcx]
+    call .vget
+    mov rdx, [mdl+MD_NDEC]
+    add rdx, rcx
+    mov [rdi+rdx*4], eax
+    jmp .vn
+.ve:                            ; E widens in place, back to front
+    mov rcx, r9
+.vel:
+    dec rcx
+    js .vz
+    mov rax, rcx
+    call .vget
+    mov [rdi+rcx*4], eax
+    jmp .vel
+.vz:
+    mov r10, rdi
+    lea rdi, [rdi+r9*4]
+    mov rcx, [mdl+MD_NDEC]
+    sub rcx, r9
+    xor eax, eax
+    rep stosd
+    mov rdi, r10
+    mov rcx, rbx
+    mov rdx, rdi
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call file_write
+    add rsp, 40
+    test eax, eax
+    jz .bad
+    ret
+.vget:                          ; rax = compact index -> eax = that v as f32 bits
+    cmp dword [mdl_adam16], 0
+    je .vg32
+    movzx eax, word [rdi+rax*2]
+    shl eax, 16
+    ret
+.vg32:
+    mov eax, [rdi+rax*4]
+    ret
 .bad:
     lea rcx, [e_write]
     call fatal
@@ -182,8 +247,14 @@ ck_load:
     call .arr
     lea rsi, [d_adm]
     call .mom
+    cmp dword [mdl_muon], 0
+    jne .muon_v
     lea rsi, [d_adv]
     call .mom
+    jmp .closed
+.muon_v:
+    call .vmuon
+.closed:
     mov rcx, rbx
     call file_close
     call model_cast
@@ -244,6 +315,65 @@ ck_load:
     add r8, r8
     call gpu_up
     add rsp, 40
+    ret
+.vmuon:                         ; the file's v for all params, squeezed down to E and
+    sub rsp, 40                 ; the norms. E first, front to back, then the norms
+    mov rcx, rbx
+    mov rdx, rdi
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call file_read
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    cmp rax, rcx
+    jne .bad
+    mov r9, [mdl+MD_V]
+    imul r9, [mdl+MD_D]
+    xor ecx, ecx
+.ve:
+    cmp rcx, r9
+    jae .vn0
+    mov eax, [rdi+rcx*4]
+    mov r8, rcx
+    call .vput
+    inc rcx
+    jmp .ve
+.vn0:
+    xor ecx, ecx
+.vn:
+    mov rax, [mdl+MD_NDEC]
+    add rax, rcx
+    cmp rax, [mdl+MD_NP]
+    jae .vup
+    mov eax, [rdi+rax*4]
+    lea r8, [r9+rcx]
+    call .vput
+    inc rcx
+    jmp .vn
+.vup:
+    mov rcx, [d_adv]
+    mov rdx, rdi
+    mov r8, [mdl_nv]
+    shl r8, 1
+    cmp dword [mdl_adam16], 0
+    jne .vu
+    shl r8, 1
+.vu:
+    call gpu_up
+    add rsp, 40
+    ret
+.vput:                          ; eax = f32 bits, r8 = compact index
+    cmp dword [mdl_adam16], 0
+    je .vp32
+    mov edx, eax
+    shr edx, 16
+    and edx, 1
+    lea eax, [rax+rdx+0x7fff]
+    shr eax, 16
+    mov [rdi+r8*2], ax
+    ret
+.vp32:
+    mov [rdi+r8*4], eax
     ret
 .bad:
     lea rcx, [e_read]

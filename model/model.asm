@@ -96,7 +96,7 @@ c_ns_c     dd 2.0315
 
 section .bss
 alignb 8
-global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, lp, d_params, d_bf, d_grad, d_adm, d_adv
+global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad, d_adm, d_adv
 global d_logits, d_loss, d_gn, k_f2bf, mm_ref_f, mm_tc_f
 mdl        resb MD_SIZE
 mdl_fast   resd 1
@@ -106,6 +106,7 @@ mdl_adam16 resd 1               ; 1 = adam's m and v in bf16
 mdl_bfall  resd 1               ; 1 = a bf16 copy of every param even with fp8 (test\model
                                 ; runs both on one setup)
 mdl_muon   resd 1               ; 1 = the layer matrices use muon instead of adam
+mdl_nv     resq 1               ; elements of adam's v. muon only keeps one for E and norms
 mdl_recomp resd 1               ; 1 = swiglu h and g aren't saved, the backward redoes them
 d_hs       resq 1               ; one layer's worth of h and g for that
 d_gs       resq 1
@@ -962,17 +963,32 @@ model_setup:
     lea rcx, [rbx*4]
     call dalloc
     mov [d_grad], rax
-    ; adam's moments: f32, or bf16 with v right after m
-    lea rcx, [rbx*4]
-    call dalloc
-    mov [d_adm], rax
+    ; adam's moments: f32, or bf16 with v right after m. the matrices muon steps
+    ; only need m (their momentum), so v is just E's and the norms'
+    mov rax, rbx
+    cmp dword [mdl_muon], 0
+    je .nv
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    add rax, rbx
+    sub rax, [mdl+MD_NDEC]
+.nv:
+    mov [mdl_nv], rax
     cmp dword [mdl_adam16], 0
     je .m32
+    lea rcx, [rax+rbx]
+    lea rcx, [rcx*2+4]          ; room for the memset to round up
+    call dalloc
+    mov [d_adm], rax
     lea rax, [rax+rbx*2]
     mov [d_adv], rax
     jmp .moms
 .m32:
     lea rcx, [rbx*4]
+    call dalloc
+    mov [d_adm], rax
+    mov rcx, [mdl_nv]
+    shl rcx, 2
     call dalloc
     mov [d_adv], rax
 .moms:
@@ -1573,13 +1589,19 @@ model_adam0:
     sub rsp, 40
     mov rcx, [d_adm]
     xor edx, edx
-    mov r8, [mdl+MD_NP]         ; all of m (f32), or m and v (bf16)
+    mov r8, [mdl+MD_NP]         ; all of m (f32), or m and v (bf16), in u32s
+    cmp dword [mdl_adam16], 0
+    je .m
+    add r8, [mdl_nv]
+    inc r8
+    shr r8, 1
+.m:
     CU cuMemsetD32
     cmp dword [mdl_adam16], 0
     jne .done
     mov rcx, [d_adv]
     xor edx, edx
-    mov r8, [mdl+MD_NP]
+    mov r8, [mdl_nv]
     CU cuMemsetD32
 .done:
     add rsp, 40
@@ -2377,8 +2399,16 @@ model_step:
     mov rax, [d_adm]
     add rax, rdx
     mov [kl+KL_ARGS+16], rax
-    mov rax, [d_adv]
-    add rax, rdx
+    ; v is compact here: the norms' comes right after E's
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    mov r9d, 4
+    cmp dword [mdl_adam16], 0
+    je .hv
+    mov r9d, 2
+.hv:
+    imul rax, r9
+    add rax, [d_adv]
     mov [kl+KL_ARGS+24], rax
     xor eax, eax                ; no bf16 copy, unless everything has one
     mov rdx, [d_bfn]

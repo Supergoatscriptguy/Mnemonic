@@ -58,8 +58,10 @@ k_newctx  db "newctx", 0
 k_resched db "reschedule", 0
 k_hours   db "hours", 0
 k_until   db "until", 0
+k_vramchk db "vram_check", 0
 k_lctx    db "long_ctx", 0
 k_ltok    db "long_tokens", 0
+e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs", 0
 e_vctx    db "val_ctx has to be a multiple of 64, no more than ctx, and divide micro x ctx", 0
 e_sched   db "this run was planned for a different number of steps (did tokens or batch change?). reschedule=1 goes on anyway", 0
 d_data    db "datasets\fineweb\shard_*.tok", 0
@@ -144,6 +146,7 @@ ltok      resq 1
 lstep     resq 1                ; first step of that phase
 inlong    resd 1
 switch    resd 1                ; stopping to change ctx
+free0     resq 1                ; gpu memory free before we allocated
 local     resb 16               ; SYSTEMTIME
 ; derived
 accum     resq 1
@@ -223,8 +226,23 @@ start:
     mov [mdl+MD_T], rax
     mov dword [mdl_recomp], 1
 .short:
+    call gpu_meminfo
+    mov [free0], rax
     mov ecx, 2
     call model_setup
+    ; vram_check=1: windows would quietly page what doesn't fit
+    lea rcx, [k_vramchk]
+    xor edx, edx
+    call cfg_int
+    test rax, rax
+    jz .fits
+    mov rax, [vram]
+    add rax, 256 << 20          ; the context, loader buffers and a margin
+    cmp rax, [free0]
+    jbe .fits
+    lea rcx, [e_vram]
+    call fatal
+.fits:
     call settings
     cmp dword [inlong], 0
     je .short2
