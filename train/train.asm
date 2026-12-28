@@ -2022,8 +2022,11 @@ save:
     ret
 
 ; the checkpoint just saved (its path still in msg) -> <run>\before_long.ckpt, so
-; there's a way back if the long ctx part goes wrong
+; there's a way back if the long ctx part goes wrong. copied through the temp name, so
+; a kill halfway can't leave half a file under the real one
 keep_short:
+    push rsi
+    push rdi
     sub rsp, 40
     lea rcx, [keeppath]
     lea rdx, [ckpath]
@@ -2033,11 +2036,23 @@ keep_short:
     call fmt_str
     mov byte [rax], 0
     lea rcx, [msg]
-    lea rdx, [keeppath]
+    lea rdx, [cktmp]
     call file_copy
     test eax, eax
-    jnz .ok
-    say "  couldn't copy the checkpoint to before_long.ckpt", 13, 10
-.ok:
+    jz .bad
+    lea rcx, [cktmp]
+    lea rdx, [keeppath]
+    call file_replace
+    test eax, eax
+    jnz .out
+.bad:
+    lea rdi, [msg+2048]
+    emit "  couldn't copy the checkpoint to before_long.ckpt", 13, 10
+    lea rcx, [msg+2048]
+    mov rdx, rdi
+    call note                   ; above the bar and into the log
+.out:
     add rsp, 40
+    pop rdi
+    pop rsi
     ret
