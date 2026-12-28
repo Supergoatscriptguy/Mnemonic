@@ -1,4 +1,5 @@
-; chatpack out.tok in.tok [in.tok*3 ...] [+in.tok ...] [ctx=1024] [seed=1]
+; chatpack out.tok in.tok [in.tok*3 ...] [+in.tok ...] [~in.tok ...] [^in.tok ...]
+;          [ctx=1024] [seed=1] [maxreply=0]
 ; chat .tok files -> one file for fine-tuning. the conversations (each input
 ; repeated *N times) get shuffled and packed into blocks of exactly ctx tokens:
 ; every block starts at a conversation and none crosses into the next block, the
@@ -11,6 +12,12 @@
 ; them. for small sets repeated many times (the identity set): packed together,
 ; a conversation can see its twins earlier in the block and the model learns to
 ; copy the answer from there instead of knowing it
+; ~in.tok: its conversations get joined, 1 to 8 in a row behind one <|bos|> (as
+; many as fit), so chats run long and change subject. the ones with a system
+; message stay on their own, it'd keep applying to whatever came after
+; ^in.tok: like ~ but only ever first in a chat (greetings)
+; maxreply=N: replies over N tokens stay as context but aren't targets. a
+; conversation with nothing left to learn from is left out
 ; uses: tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -28,11 +35,15 @@ CHUNK  equ 32 << 20             ; output buffer
 CV_PTR equ 0
 CV_LEN equ 8
 FIRST  equ 1 << 62
+GREET  equ 1 << 61              ; pool entry that has to start its chat
+JOIN   equ 8                    ; most conversations in one chat
+LOOK   equ 256                  ; how far join looks for one that still fits
 
 section .rdata
 k_ctx    db "ctx", 0
 k_seed   db "seed", 0
-e_usage  db "usage: chatpack out.tok in.tok [in.tok*N ...] [+in.tok ...] [ctx=1024] [seed=1]", 0
+k_maxr   db "maxreply", 0
+e_usage  db "usage: chatpack out.tok in.tok [in.tok*N ...] [+in.tok ...] [~in.tok ...] [^in.tok ...] [ctx=1024] [seed=1] [maxreply=0]", 0
 e_open   db "can't map ", 0
 e_chat   db "not a chat .tok file: ", 0
 e_hash   db "the inputs were made with different tokenizers", 0
@@ -63,10 +74,22 @@ hdr      resb TF_SIZE
 files    resq MAXIN
 reps     resq MAXIN
 flags    resq MAXIN
-curflag  resq 1
 nfiles   resq 1
 outname  resq 1
 padbuf   resq 1                 ; ctx tokens of padding
+maxreply resq 1                 ; 0 = any length
+nlong    resq 1                 ; replies kept as context only
+nnone    resq 1                 ; conversations left with no target
+how      resb MAXIN             ; 1 = ~ input, 2 = ^
+pool     resq 1                 ; MAXCV entries like cv, without the <|bos|>
+npool    resq 1
+nchat    resq 1                 ; chats made from the pool
+ngreet   resq 1
+njoin    resq JOIN + 1          ; chats by how many went in
+garena   resb ARENA_SIZE        ; unmasked copies and the joined chats
+curin    resq 1                 ; input being gathered
+incv     resq MAXIN             ; per input: conversations, targets
+intg     resq MAXIN
 
 section .text
 
@@ -108,6 +131,17 @@ start:
     mov [rax+rbx*8], rcx
     inc rdi
 .plain:
+    lea rax, [how]
+    cmp byte [rdi], '~'
+    jne .nj
+    mov byte [rax+rbx], 1
+    inc rdi
+.nj:
+    cmp byte [rdi], '^'
+    jne .whole
+    mov byte [rax+rbx], 2
+    inc rdi
+.whole:
     lea rax, [reps]
     mov qword [rax+rbx*8], 1
     mov rcx, rdi
@@ -153,6 +187,13 @@ start:
     lea rcx, [rng]
     mov rdx, rax
     call rng_seed
+    lea rcx, [k_maxr]
+    xor edx, edx
+    call cfg_int
+    mov [maxreply], rax
+    lea rcx, [garena]
+    mov rdx, 1 << 33
+    call arena_init
     mov ecx, MAXCV * 16
     call mem_alloc
     mov [cv], rax
@@ -162,6 +203,9 @@ start:
     mov ecx, MAXCV * 16
     call mem_alloc
     mov [order], rax
+    mov ecx, MAXCV * 16
+    call mem_alloc
+    mov [pool], rax
 
     xor esi, esi
 .in:
@@ -171,13 +215,14 @@ start:
     mov rcx, [rax+rsi*8]
     lea rax, [reps]
     mov rdx, [rax+rsi*8]
-    lea rax, [flags]
-    mov rax, [rax+rsi*8]
-    mov [curflag], rax
+    mov [curin], rsi
     call gather
     inc rsi
     jmp .in
 .gathered:
+    call join
+    mov rcx, [cv]
+    mov rdx, [ncv]
     call shuffle
     call pack
     call write
@@ -265,49 +310,302 @@ gather:
     mov rcx, rbx
     call fatal
 
-; gather's helper: tokens [r14, rcx) of rdi become one conversation. keeps rcx
+; gather's helper: tokens [r14, rcx) of rdi become one conversation, in cv or,
+; if it can be joined, in pool. keeps rcx
 addcv:
+    push rbx
+    push rsi
+    push rdi
+    push rcx
+    sub rsp, 40
+    lea rsi, [rdi+r14*2]        ; its tokens
+    mov rbx, rcx
+    sub rbx, r14                ; how many
+    cmp rbx, [ctx]
+    jbe .fits
+    ; too long: keep whole turns, up to the last assistant <|end|> that fits.
+    ; cut mid-reply, the model would learn that replies can just stop without one
+    mov rbx, [ctx]
+.back:
+    dec rbx
+    js .drop
+    cmp word [rsi+rbx*2], TOK_END | MASKBIT
+    jne .back
+    inc rbx
+    inc qword [ncut]
+    jmp .fits
+.drop:
+    inc qword [ndrop]           ; even the first reply doesn't fit
+    jmp .ret
+.fits:
+    xor edi, edi                ; 1 = goes in the pool
+    mov rax, [curin]
+    lea rcx, [how]
+    cmp byte [rcx+rax], 0
+    je .count
+    cmp rbx, 2
+    jb .count
+    cmp word [rsi+2], TOK_USER
+    jne .count
+    xor eax, eax
+.sys:
+    cmp word [rsi+rax*2], TOK_SYSTEM
+    je .count
+    inc rax
+    cmp rax, rbx
+    jb .sys
+    mov edi, 1
+    ; whatever follows it has to start on a user turn, so it ends on a reply
+.trim:
+    cmp word [rsi+rbx*2-2], TOK_END | MASKBIT
+    je .count
+    dec rbx
+    jnz .trim
+    inc qword [nnone]
+    jmp .ret
+.count:
+    mov rdx, rbx
+    xor ecx, ecx
+    call replies
+    cmp qword [maxreply], 0
+    je .keep
+    test r8, r8
+    jnz .some
+    inc qword [nnone]
+    add [nlong], r9
+    jmp .ret
+.some:
+    test r9, r9
+    jz .keep
+    add [nlong], r9
+    ; the input is mapped read only, unmask a copy
+    lea rcx, [garena]
+    lea rdx, [rbx*2]
+    mov r8d, 2
+    call arena_alloc
+    push rdi
+    mov rdi, rax
+    mov rcx, rbx
+    rep movsw
+    pop rdi
+    mov rsi, rax
+    mov rdx, rbx
+    mov ecx, 1
+    call replies
+.keep:
+    mov rax, [curin]
+    lea rcx, [intg]
+    add [rcx+rax*8], r8
+    lea rcx, [incv]
+    inc qword [rcx+rax*8]
+    test edi, edi
+    jnz .pool
+    lea rcx, [flags]
+    or rbx, [rcx+rax*8]
+    mov rcx, rsi
+    mov rdx, rbx
+    call newcv
+    jmp .ret
+.pool:
+    mov rcx, [npool]
+    cmp rcx, MAXCV
+    jb .room
+    lea rcx, [e_many]
+    call fatal
+.room:
+    shl rcx, 4
+    add rcx, [pool]
+    add rsi, 2                  ; join writes the <|bos|>
+    dec rbx
+    lea rdx, [how]
+    cmp byte [rdx+rax], 2
+    jne .put
+    bts rbx, 61
+.put:
+    mov [rcx+CV_PTR], rsi
+    mov [rcx+CV_LEN], rbx
+    inc qword [npool]
+.ret:
+    add rsp, 40
+    pop rcx
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = tokens, rdx = CV_LEN. a new entry in cv
+newcv:
+    sub rsp, 40
     mov rax, [ncv]
     cmp rax, MAXCV
     jb .room
     lea rcx, [e_many]
     call fatal
 .room:
-    mov rdx, rcx
-    sub rdx, r14
-    cmp rdx, [ctx]
-    jbe .fits
-    ; too long: keep whole turns, up to the last assistant <|end|> that fits.
-    ; cut mid-reply, the model would learn that replies can just stop without one
-    mov rdx, [ctx]
-.back:
-    dec rdx
-    js .drop
-    lea r8, [r14+rdx]
-    cmp word [rdi+r8*2], TOK_END | MASKBIT
-    jne .back
-    inc rdx
-    inc qword [ncut]
-    jmp .fits
-.drop:
-    inc qword [ndrop]           ; even the first reply doesn't fit
-    ret
-.fits:
     shl rax, 4
     add rax, [cv]
-    lea r8, [rdi+r14*2]
-    mov [rax+CV_PTR], r8
-    or rdx, [curflag]
+    mov [rax+CV_PTR], rcx
     mov [rax+CV_LEN], rdx
     inc qword [ncv]
+    add rsp, 40
     ret
 
-; fisher-yates over the conversations
+; the replies in the conversation at rsi, rdx tokens. r8 = targets in the ones
+; short enough, r9 = how many are over maxreply. ecx = 1 also unmasks those
+replies:
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d              ; length of the reply we're in
+    xor r11d, r11d
+.t:
+    cmp r11, rdx
+    jae .done
+    movzx eax, word [rsi+r11*2]
+    inc r11
+    test eax, MASKBIT
+    jz .other
+    inc r10
+    cmp eax, TOK_END | MASKBIT
+    jne .t
+    cmp qword [maxreply], 0
+    je .other
+    cmp r10, [maxreply]
+    jbe .other
+    inc r9
+    test ecx, ecx
+    jz .skip
+    mov rax, r11
+.un:
+    dec rax
+    and word [rsi+rax*2], MASKBIT - 1
+    dec r10
+    jnz .un
+.skip:
+    xor r10d, r10d
+    jmp .t
+.other:
+    add r8, r10
+    xor r10d, r10d
+    jmp .t
+.done:
+    add r8, r10
+    ret
+
+; shuffles the pool and strings it into chats: 1 to JOIN conversations each,
+; fewer if nothing within LOOK still fits. without the looking, chats come out
+; big and awkward and blocks end up a sixth padding
+join:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rcx, [pool]
+    mov rdx, [npool]
+    call shuffle
+    xor r13d, r13d              ; next one
+.chat:
+    cmp r13, [npool]
+    jae .done
+    lea rcx, [rng]
+    call rng_next
+    and eax, JOIN - 1
+    lea r15, [rax+1]            ; how many we'd like
+    mov rsi, r13
+    shl rsi, 4
+    add rsi, [pool]
+    mov ebx, 1                  ; tokens, with the <|bos|>
+    xor r14d, r14d              ; conversations
+    mov rdi, rsi
+.fit:
+    mov rax, [rdi+CV_LEN]
+    btr rax, 61
+    jnc .nog
+    test r14, r14
+    jnz .look
+.nog:
+    add rax, rbx
+    cmp rax, [ctx]
+    ja .look                    ; never the first one, each fits alone
+    mov rbx, rax
+    inc r14
+    inc r13
+    add rdi, 16
+    cmp r14, r15
+    jae .full
+    cmp r13, [npool]
+    jb .fit
+    jmp .full
+.look:
+    ; swap one that does fit up into this spot, this one gets another go later
+    mov rdx, [npool]
+    sub rdx, r13
+    mov eax, LOOK
+    cmp rdx, rax
+    cmova rdx, rax
+    mov rcx, rdi
+.next:
+    dec rdx
+    jz .full
+    add rcx, 16
+    mov rax, [rcx+CV_LEN]
+    bt rax, 61
+    jc .next
+    add rax, rbx
+    cmp rax, [ctx]
+    ja .next
+    movdqu xmm0, [rcx]
+    movdqu xmm1, [rdi]
+    movdqu [rdi], xmm0
+    movdqu [rcx], xmm1
+    jmp .fit
+.full:
+    lea rax, [njoin]
+    inc qword [rax+r14*8]
+    inc qword [nchat]
+    bt qword [rsi+CV_LEN], 61
+    adc qword [ngreet], 0
+    lea rcx, [garena]
+    lea rdx, [rbx*2]
+    mov r8d, 2
+    call arena_alloc
+    mov r12, rax
+    mov word [rax], TOK_BOS
+    lea rdi, [rax+2]
+.cp:
+    mov rcx, [rsi+CV_LEN]
+    btr rcx, 61
+    mov rdx, rsi
+    mov rsi, [rsi+CV_PTR]
+    rep movsw
+    lea rsi, [rdx+16]
+    dec r14
+    jnz .cp
+    mov rcx, r12
+    mov rdx, rbx
+    call newcv
+    jmp .chat
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; fisher-yates over rdx entries at rcx
 shuffle:
     push rbx
     push rsi
     sub rsp, 40
-    mov rbx, [ncv]
+    mov rsi, rcx
+    mov rbx, rdx
 .i:
     cmp rbx, 1
     jbe .done
@@ -316,7 +614,6 @@ shuffle:
     xor edx, edx
     div rbx                     ; j in [0, i]
     dec rbx
-    mov rsi, [cv]
     shl rdx, 4
     add rdx, rsi
     mov rax, rbx
@@ -549,7 +846,8 @@ write:
     ret
 
 report:
-    sub rsp, 40
+    push rsi
+    sub rsp, 32
     say "  "
     mov rcx, [ncv]
     call print_dec
@@ -562,7 +860,51 @@ report:
     say " cut back to whole turns, "
     mov rcx, [ndrop]
     call print_dec
-    say " dropped", 13, 10, "  "
+    say " dropped", 13, 10
+    cmp qword [maxreply], 0
+    je .noml
+    say "  replies over "
+    mov rcx, [maxreply]
+    call print_dec
+    say " tokens: "
+    mov rcx, [nlong]
+    call print_dec
+    say " kept as context only", 13, 10
+.noml:
+    cmp qword [nnone], 0
+    je .nonone
+    say "  "
+    mov rcx, [nnone]
+    call print_dec
+    say " conversations with nothing to learn from, dropped", 13, 10
+.nonone:
+    cmp qword [nchat], 0
+    je .noglue
+    say "  joined "
+    mov rcx, [npool]
+    call print_dec
+    say " conversations into "
+    mov rcx, [nchat]
+    call print_dec
+    say " chats, "
+    mov rcx, [ngreet]
+    call print_dec
+    say " start with a ^ one. by conversations in a chat:", 13, 10, "   "
+    mov esi, 1
+.hist:
+    say " "
+    mov rcx, rsi
+    call print_dec
+    say ": "
+    lea rax, [njoin]
+    mov rcx, [rax+rsi*8]
+    call print_dec
+    inc esi
+    cmp esi, JOIN
+    jbe .hist
+    say 13, 10
+.noglue:
+    say "  "
     mov rcx, [nblk]
     call print_dec
     say " blocks of "
@@ -584,7 +926,55 @@ report:
     mov rcx, [outname]
     call print_z
     say 13, 10
-    add rsp, 40
+    ; what each input put in
+    xor esi, esi
+.in:
+    cmp rsi, [nfiles]
+    jae .done
+    say "    "
+    lea rax, [incv]
+    mov rcx, [rax+rsi*8]
+    call print_dec
+    say " conversations, "
+    lea rax, [intg]
+    mov rcx, [rax+rsi*8]
+    call print_dec
+    say " targets ("
+    lea rax, [intg]
+    cvtsi2sd xmm0, qword [rax+rsi*8]
+    cvtsi2sd xmm1, qword [targets]
+    divsd xmm0, xmm1
+    mulsd xmm0, [c_100]
+    mov edx, 1
+    call print_fixed
+    say "%)  "
+    lea rax, [how]
+    cmp byte [rax+rsi], 1
+    jne .nt
+    say "~"
+.nt:
+    lea rax, [how]
+    cmp byte [rax+rsi], 2
+    jne .name
+    say "^"
+.name:
+    lea rax, [files]
+    mov rcx, [rax+rsi*8]
+    call print_z
+    lea rax, [reps]
+    cmp qword [rax+rsi*8], 1
+    je .nl
+    say "*"
+    lea rax, [reps]
+    mov rcx, [rax+rsi*8]
+    call print_dec
+.nl:
+    say 13, 10
+    inc esi
+    jmp .in
+.done:
+    add rsp, 32
+    pop rsi
     ret
 
 section .rdata
