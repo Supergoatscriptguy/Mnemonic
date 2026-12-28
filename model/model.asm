@@ -50,7 +50,19 @@ kn_f2bf    db "f2bf", 0
 kn_mxq     db "mxq", 0
 kn_mxqt    db "mxqt", 0
 kn_gmx     db "gemm_mx", 0
+kn_mmom    db "muon_mom", 0
+kn_munit   db "muon_scale", 0
+kn_mt      db "muon_t", 0
+kn_max     db "muon_ax", 0
+kn_mupd    db "muon_upd", 0
 
+ck_muon    db "muon", 0
+ck_mbeta   db "muon_beta", 0
+ck_mscale  db "muon_scale", 0
+ck_mlr     db "muon_lr", 0
+ck_mnest   db "muon_nesterov", 0
+ck_msteps  db "muon_steps", 0
+ck_recomp  db "recompute", 0
 ck_layer   db "n_layer", 0
 ck_d       db "d_model", 0
 ck_head    db "n_head", 0
@@ -65,6 +77,7 @@ ck_fp8     db "fp8", 0
 ck_adam16  db "adam16", 0
 e_heads    db "n_head has to be a multiple of n_kv_head, and d_model of n_head", 0
 e_fp8      db "fp8=1 needs the fast kernels", 0
+e_muon     db "muon=1 needs bf16 activations", 0
 e_fast     db "the fast kernels need head dim 64, ctx a multiple of 64, and d_model, ffn, vocab, heads*64 and micro*ctx multiples of 128", 0
 
 align 8
@@ -73,11 +86,17 @@ c_std      dq 0.02
 c_one      dq 1.0
 c_two      dq 2.0
 c_three    dq 3.0
+c_mbeta    dq 0.95
+c_mscale   dq 0.2
 c_onef     dd 1.0
+; newton-schulz x -> a x + b x^3 + c x^5 on the singular values (keller jordan's muon)
+c_ns_a     dd 3.4445
+c_ns_b     dd -4.7750
+c_ns_c     dd 2.0315
 
 section .bss
 alignb 8
-global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, lp, d_params, d_bf, d_grad, d_adm, d_adv
+global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, lp, d_params, d_bf, d_grad, d_adm, d_adv
 global d_logits, d_loss, d_gn, k_f2bf, mm_ref_f, mm_tc_f
 mdl        resb MD_SIZE
 mdl_fast   resd 1
@@ -86,6 +105,31 @@ mdl_fp8    resd 1               ; 1 = the layers' matmuls in mxfp8 (MM_X8 ones)
 mdl_adam16 resd 1               ; 1 = adam's m and v in bf16
 mdl_bfall  resd 1               ; 1 = a bf16 copy of every param even with fp8 (test\model
                                 ; runs both on one setup)
+mdl_muon   resd 1               ; 1 = the layer matrices use muon instead of adam
+mdl_recomp resd 1               ; 1 = swiglu h and g aren't saved, the backward redoes them
+d_hs       resq 1               ; one layer's worth of h and g for that
+d_gs       resq 1
+mn_nest    resd 1               ; nesterov momentum
+mn_steps   resq 1               ; newton-schulz iterations
+mn_beta    resq 1               ; momentum
+mn_scale   resq 1               ; the update's rms, times sqrt(the long side)
+mn_lr      resq 1               ; on top of the schedule's lr
+mb_lr      resd 1               ; this step's, f32 for the kernels
+mb_wd      resd 1
+mb_clip    resd 1
+mb_beta    resd 1
+d_mx       resq 1               ; X, the matrix being orthogonalized, bf16
+d_mx2      resq 1
+d_mr       resq 1               ; f32: the momentum step, then a X
+d_ma       resq 1               ; gram matrix, T = cA + bI, B = T A
+d_mt       resq 1
+d_mb       resq 1
+d_mn       resq 1               ; |x|^2
+k_mmom     resq 1
+k_munit    resq 1
+k_mt       resq 1
+k_max      resq 1
+k_mupd     resq 1
 d_bfn      resq 1               ; params with a bf16 copy: all, or just E under fp8
 mmbfx      resq 1               ; mmbf, mmbftb plus MM_X8
 mmbftbx    resq 1
@@ -271,6 +315,8 @@ mm_go:
     ; twice over splits its k (the tokens) into up to 8 slices
     test dword [kl+KL_ARGS+56], MM_TA
     jz .one
+    test dword [kl+KL_ARGS+56], MM_BF   ; the partials are f32, so C has to be
+    jnz .one
     mov eax, ecx
     imul eax, edx               ; tiles
     mov r8d, [gpu_nsm]
@@ -656,6 +702,34 @@ model_config:
     xor edx, edx
     call cfg_int
     mov [mdl_adam16], eax
+    lea rcx, [ck_muon]
+    xor edx, edx
+    call cfg_int
+    mov [mdl_muon], eax
+    lea rcx, [ck_mnest]
+    mov edx, 1
+    call cfg_int
+    mov [mn_nest], eax
+    lea rcx, [ck_msteps]
+    mov edx, 5
+    call cfg_int
+    mov [mn_steps], rax
+    lea rcx, [ck_mbeta]
+    movsd xmm1, [c_mbeta]
+    call cfg_float
+    movsd [mn_beta], xmm0
+    lea rcx, [ck_mscale]
+    movsd xmm1, [c_mscale]
+    call cfg_float
+    movsd [mn_scale], xmm0
+    lea rcx, [ck_mlr]
+    movsd xmm1, [c_one]
+    call cfg_float
+    movsd [mn_lr], xmm0
+    lea rcx, [ck_recomp]
+    xor edx, edx
+    call cfg_int
+    mov [mdl_recomp], eax
     add rsp, 40
     ret
 
@@ -690,7 +764,8 @@ fl_ops  dq kn_embed, k_embed, kn_embedb, k_embedb, kn_rms, k_rms, kn_rmsb, k_rms
         dq kn_rmsdw, k_rmsdw, kn_colsum, k_colsum, kn_rope, k_rope, kn_swi, k_swi
         dq kn_swib, k_swib, kn_xent, k_xent, kn_adamw, k_adamw, kn_adamw16, k_adamw16
         dq kn_sumsq, k_sumsq
-        dq kn_split, k_splitsum, 0
+        dq kn_split, k_splitsum, kn_mmom, k_mmom, kn_munit, k_munit, kn_mt, k_mt
+        dq kn_max, k_max, kn_mupd, k_mupd, 0
 fl_attn dq kn_attdot, k_attdot, kn_attsm, k_attsm, kn_attmix, k_attmix
         dq kn_attds, k_attds, kn_attdkv, k_attdkv
         dq kn_ffwd, k_ffwd, kn_attnd, k_attnd, kn_fdq, k_fdq, kn_fdkv, k_fdkv, 0
@@ -948,9 +1023,27 @@ model_setup:
     mov rax, rdx
     blk LP_G
     mov [mdl+MD_ACTL], r14
+    cmp dword [mdl_recomp], 0
+    je .saveh
+    ; h and g come last, leave them out of the per layer blocks
+    mov rax, [offs+LP_H]
+    mov [mdl+MD_ACTL], rax
+    mov rcx, r12
+    imul rcx, [mdl+MD_F]
+    imul rcx, r13
+    shl rcx, 1
+    call dalloc
+    mov [d_hs], rax
+    mov rcx, r12
+    imul rcx, [mdl+MD_F]
+    imul rcx, r13
+    call dalloc
+    mov [d_gs], rax
+.saveh:
+    ; L layers, plus the final norm's x, xn and rstd
     mov rcx, [mdl+MD_L]
-    inc rcx
-    imul rcx, r14
+    imul rcx, [mdl+MD_ACTL]
+    add rcx, [offs+LP_QKV]
     call dalloc
     mov [d_act], rax
 
@@ -1024,6 +1117,44 @@ model_setup:
     shl rcx, 2                  ; T * hd/2 * (cos, sin) f32
     call dalloc
     mov [d_rope], rax
+    cmp dword [mdl_muon], 0
+    je .nomuon
+    cmp qword [mdl+MD_ES], 2
+    je .muon
+    lea rcx, [e_muon]
+    call fatal
+.muon:
+    ; muon's scratch. a matrix block is at most max(F, QKV) x D, its short side <= D
+    mov r15, [mdl+MD_F]
+    mov rax, [mdl+MD_QKV]
+    cmp rax, r15
+    cmova r15, rax
+    imul r15, [mdl+MD_D]
+    lea rcx, [r15*2]
+    call dalloc
+    mov [d_mx], rax
+    lea rcx, [r15*2]
+    call dalloc
+    mov [d_mx2], rax
+    lea rcx, [r15*4]
+    call dalloc
+    mov [d_mr], rax
+    mov r15, [mdl+MD_D]
+    imul r15, r15
+    add r15, r15
+    mov rcx, r15
+    call dalloc
+    mov [d_ma], rax
+    mov rcx, r15
+    call dalloc
+    mov [d_mt], rax
+    mov rcx, r15
+    call dalloc
+    mov [d_mb], rax
+    mov ecx, 256
+    call dalloc
+    mov [d_mn], rax
+.nomuon:
     cmp dword [mdl_fast], 0     ; train fast=0 runs the naive attention too
     je .naive
     cmp qword [mdl+MD_NAIVE], 0
@@ -1110,6 +1241,13 @@ model_setup:
     add rsi, 8
     cmp rsi, LP_G
     jbe .act
+    cmp dword [mdl_recomp], 0
+    je .acts
+    mov rax, [d_hs]
+    mov [rdi+LP_H], rax
+    mov rax, [d_gs]
+    mov [rdi+LP_G], rax
+.acts:
     add r14, [mdl+MD_ACTL]
     ; norm weights
     mov rax, [d_params]
@@ -1670,6 +1808,22 @@ flashgrid:
     lea rcx, [kl]
     jmp gpu_launch
 
+; rsi = layer: g = swiglu(h)
+swiglu:
+    sub rsp, 40
+    KF k_swi
+    karg 0, [rsi+LP_H]
+    karg 1, [rsi+LP_G]
+    karg 2, [cur_m]
+    karg 3, [mdl+MD_F]
+    mov eax, [mdl_bf]
+    karg 4, rax
+    mov rcx, [cur_m]
+    imul rcx, [mdl+MD_F]
+    call lin
+    add rsp, 40
+    ret
+
 ; rsi = layer. y and lse from the qkv
 attn_fwd:
     sub rsp, 40
@@ -1880,16 +2034,7 @@ model_fwd:
     mov rdi, [mdl+MD_F]
     add rdi, rdi
     MM [rsi+LP_XN2], [rsi+LP_W13], [rsi+LP_H], 0, [cur_m], rdi, [mdl+MD_D], [mmbfx]
-    KF k_swi
-    karg 0, [rsi+LP_H]
-    karg 1, [rsi+LP_G]
-    karg 2, [cur_m]
-    karg 3, [mdl+MD_F]
-    mov eax, [mdl_bf]
-    karg 4, rax
-    mov rcx, [cur_m]
-    imul rcx, [mdl+MD_F]
-    call lin
+    call swiglu
     MM [rsi+LP_G], [rsi+LP_W2], [rsi+LP_SIZE+LP_X], [rsi+LP_X2], [cur_m], [mdl+MD_D], [mdl+MD_F], MM_X8
     add rsi, LP_SIZE
     inc r13
@@ -1981,6 +2126,14 @@ model_bwd:
     sub rsi, LP_SIZE
     dec r13
     js .embed
+    cmp dword [mdl_recomp], 0
+    je .saved
+    ; h = xn2 W13^T and g = swiglu(h) again, once s2 is done with the last g
+    lea rcx, [ev_drest]
+    call waitfor
+    MM [rsi+LP_XN2], [rsi+LP_W13], [rsi+LP_H], 0, [cur_m], r14, [mdl+MD_D], [mmbfx]
+    call swiglu
+.saved:
     ; mlp: x' = x2 + swiglu(norm(x2) W13^T) W2^T
     call fork
     MM [d_drest], [rsi+LP_W2], [d_dg], 0, [cur_m], [mdl+MD_F], [mdl+MD_D], [mmbftbx]
@@ -2152,6 +2305,8 @@ model_step:
     movsd xmm0, [c_one]
     divsd xmm0, xmm1
     f32arg 14, xmm0
+    cmp dword [mdl_muon], 0
+    jne .hybrid
     mov rax, [d_bfn]
     cmp rax, [mdl+MD_NP]
     jae .whole
@@ -2190,6 +2345,7 @@ model_step:
     mov ecx, 4096
     shl ecx, 8
     call lin
+.quant:
     cmp dword [mdl_fp8], 0
     je .done
     call quantw
@@ -2198,6 +2354,299 @@ model_step:
     pop rsi
     pop rbx
     ret
+.hybrid:
+    ; adam for E (decayed) and the norm weights (not), muon for every layer matrix
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    mov [kl+KL_ARGS+48], rax
+    mov [kl+KL_ARGS+56], rax
+    mov ecx, 1 << 20
+    call lin
+    mov rcx, [mdl+MD_NDEC]
+    mov rax, [d_params]
+    lea rax, [rax+rcx*4]
+    mov [kl+KL_ARGS], rax
+    mov rax, [d_grad]
+    lea rax, [rax+rcx*4]
+    mov [kl+KL_ARGS+8], rax
+    lea rdx, [rcx*4]
+    cmp dword [mdl_adam16], 0
+    je .hm
+    lea rdx, [rcx*2]
+.hm:
+    mov rax, [d_adm]
+    add rax, rdx
+    mov [kl+KL_ARGS+16], rax
+    mov rax, [d_adv]
+    add rax, rdx
+    mov [kl+KL_ARGS+24], rax
+    xor eax, eax                ; no bf16 copy, unless everything has one
+    mov rdx, [d_bfn]
+    cmp rdx, [mdl+MD_NP]
+    jb .hb
+    mov rax, [d_bf]
+    lea rax, [rax+rcx*2]
+.hb:
+    mov [kl+KL_ARGS+32], rax
+    mov rax, [mdl+MD_NP]
+    sub rax, rcx
+    mov [kl+KL_ARGS+48], rax
+    mov qword [kl+KL_ARGS+56], 0
+    mov ecx, 1 << 20
+    call lin
+    call muon_layers            ; rbx = settings
+    jmp .quant
+
+; rbx = settings. a muon step for every layer matrix
+muon_layers:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    movsd xmm0, [rbx+OP_LR]
+    mulsd xmm0, [mn_lr]
+    cvtsd2ss xmm0, xmm0
+    movd [mb_lr], xmm0
+    cvtsd2ss xmm0, [rbx+OP_WD]
+    movd [mb_wd], xmm0
+    cvtsd2ss xmm0, [rbx+OP_CLIP]
+    movd [mb_clip], xmm0
+    cvtsd2ss xmm0, [mn_beta]
+    movd [mb_beta], xmm0
+    mov rsi, [mdl+MD_V]
+    imul rsi, [mdl+MD_D]        ; layer 0's param offset
+    xor edi, edi
+.l:
+    cmp rdi, [mdl+MD_L]
+    jae .done
+    ; q, k and v on their own, if the kv rows make whole tiles
+    test qword [mdl+MD_KVD], 127
+    jnz .joined
+    mov rcx, rsi
+    mov rdx, [mdl+MD_QD]
+    mov r8, [mdl+MD_D]
+    call muon_block
+    mov rcx, [mdl+MD_QD]
+    imul rcx, [mdl+MD_D]
+    add rcx, rsi
+    mov rdx, [mdl+MD_KVD]
+    mov r8, [mdl+MD_D]
+    call muon_block
+    mov rcx, [mdl+MD_QD]
+    add rcx, [mdl+MD_KVD]
+    imul rcx, [mdl+MD_D]
+    add rcx, rsi
+    mov rdx, [mdl+MD_KVD]
+    mov r8, [mdl+MD_D]
+    call muon_block
+    jmp .o
+.joined:
+    mov rcx, rsi
+    mov rdx, [mdl+MD_QKV]
+    mov r8, [mdl+MD_D]
+    call muon_block
+.o:
+    mov rbx, [mdl+MD_QKV]
+    imul rbx, [mdl+MD_D]
+    add rbx, rsi                ; Wo [D][QD]
+    mov rcx, rbx
+    mov rdx, [mdl+MD_D]
+    mov r8, [mdl+MD_QD]
+    call muon_block
+    mov rax, [mdl+MD_QD]
+    imul rax, [mdl+MD_D]
+    add rbx, rax                ; gate and up, [F][D] each
+    mov rcx, rbx
+    mov rdx, [mdl+MD_F]
+    mov r8, [mdl+MD_D]
+    call muon_block
+    mov rax, [mdl+MD_F]
+    imul rax, [mdl+MD_D]
+    add rbx, rax
+    mov rcx, rbx
+    mov rdx, [mdl+MD_F]
+    mov r8, [mdl+MD_D]
+    call muon_block
+    mov rax, [mdl+MD_F]
+    imul rax, [mdl+MD_D]
+    add rbx, rax                ; W2 [D][F]
+    mov rcx, rbx
+    mov rdx, [mdl+MD_D]
+    mov r8, [mdl+MD_F]
+    call muon_block
+    add rsi, [mdl+MD_LSIZE]
+    inc rdi
+    jmp .l
+.done:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = param offset, rdx = rows, r8 = cols. one matrix's muon step: momentum,
+; newton-schulz on the gram matrix of its short side to orthogonalize it, apply.
+; X stays in W's own layout the whole way, only the matmul flags differ
+muon_block:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rcx                ; offset
+    mov r12, rdx                ; rows
+    mov r13, r8                 ; cols
+    mov r14, rdx                ; the short side
+    mov r15, r8                 ; and the long one
+    cmp rdx, r8
+    jbe .dims
+    mov r14, r8
+    mov r15, rdx
+.dims:
+    mov rax, r12
+    imul rax, r13
+    mov [rsp+32], rax           ; elements
+
+    ; m = beta m + g, x = g + beta m
+    KF k_mmom
+    mov rax, [d_grad]
+    lea rax, [rax+rbx*4]
+    mov [kl+KL_ARGS], rax
+    lea rax, [rbx*4]
+    cmp dword [mdl_adam16], 0
+    je .m32
+    lea rax, [rbx*2]
+.m32:
+    add rax, [d_adm]
+    mov [kl+KL_ARGS+8], rax
+    karg 2, [d_mr]
+    karg 3, [d_gn]
+    karg 4, [rsp+32]
+    mov eax, [mdl_adam16]
+    karg 5, rax
+    mov eax, [mn_nest]
+    karg 6, rax
+    kargf 7, [mb_beta]
+    kargf 8, [mb_clip]
+    mov rcx, [rsp+32]
+    call spread
+    ; X = x / |x|
+    mov rcx, [d_mn]
+    xor edx, edx
+    mov r8d, 1
+    CU cuMemsetD32
+    KF k_sumsq
+    karg 0, [d_mr]
+    karg 1, [d_sq]
+    karg 2, [rsp+32]
+    mov ecx, NSQ
+    mov edx, 1
+    mov r8d, 256
+    mov r9d, 1
+    call launch
+    KF k_colsum
+    karg 0, [d_sq]
+    karg 1, [d_mn]
+    karg 2, 1
+    karg 3, NSQ
+    mov ecx, 1
+    call lin
+    KF k_munit
+    karg 0, [d_mr]
+    karg 1, [d_mn]
+    karg 2, [d_mx]
+    karg 3, [rsp+32]
+    mov rcx, [rsp+32]
+    call spread
+
+    mov rsi, [d_mx]             ; X, and X' the next one
+    mov rdi, [d_mx2]
+    mov qword [rsp+40], 0
+.it:
+    mov rax, [rsp+40]
+    cmp rax, [mn_steps]
+    jae .upd
+    ; A = X X^T, or X^T X for a tall one
+    cmp r12, r13
+    ja .gram_t
+    MM rsi, rsi, [d_ma], 0, r14, r14, r15, MM_BF
+    jmp .t
+.gram_t:
+    MM rsi, rsi, [d_ma], 0, r14, r14, r15, MM_TA|MM_TB|MM_BF
+.t:
+    ; B = (cA + bI) A = bA + cAA
+    KF k_mt
+    karg 0, [d_ma]
+    karg 1, [d_mt]
+    karg 2, r14
+    kargf 3, [c_ns_c]
+    kargf 4, [c_ns_b]
+    mov rcx, r14
+    imul rcx, rcx
+    call spread
+    MM [d_mt], [d_ma], [d_mb], 0, r14, r14, r14, MM_BF
+    ; X' = aX + BX (XB for a tall one)
+    KF k_max
+    karg 0, rsi
+    karg 1, [d_mr]
+    karg 2, [rsp+32]
+    kargf 3, [c_ns_a]
+    mov rcx, [rsp+32]
+    call spread
+    cmp r12, r13
+    ja .x_t
+    MM [d_mb], rsi, rdi, [d_mr], r14, r15, r14, MM_TB|MM_BF
+    jmp .sw
+.x_t:
+    MM rsi, [d_mb], rdi, [d_mr], r15, r14, r14, MM_BF
+.sw:
+    xchg rsi, rdi
+    inc qword [rsp+40]
+    jmp .it
+.upd:
+    ; W -= lr (scale sqrt(long side) X + wd W)
+    KF k_mupd
+    mov rax, [d_params]
+    lea rax, [rax+rbx*4]
+    mov [kl+KL_ARGS], rax
+    karg 1, rsi
+    xor eax, eax
+    mov rdx, [d_bfn]
+    cmp rdx, [mdl+MD_NP]
+    jb .nobf
+    mov rax, [d_bf]
+    lea rax, [rax+rbx*2]
+.nobf:
+    mov [kl+KL_ARGS+16], rax
+    karg 3, [rsp+32]
+    kargf 4, [mb_lr]
+    cvtsi2sd xmm0, r15
+    sqrtsd xmm0, xmm0
+    mulsd xmm0, [mn_scale]
+    cvtsd2ss xmm0, xmm0
+    movd [kl+KL_ARGS+40], xmm0
+    kargf 6, [mb_wd]
+    mov rcx, [rsp+32]
+    call spread
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; lin over rcx elements, grid-stride past 1M threads
+spread:
+    mov eax, 1 << 20
+    cmp rcx, rax
+    cmova rcx, rax
+    jmp lin
 
 ; rcx = host tokens u16 [B][T+1], rdx = B, r8 = T, r9 = host out: pos [M], utok [M],
 ; ust [M+1] (u32, M = B*T). sorts the rows by input token for the embedding

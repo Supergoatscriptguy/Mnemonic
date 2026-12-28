@@ -19,6 +19,8 @@ e_shape db "that checkpoint is for a different model shape", 0
 
 section .bss
 alignb 8
+global ck_anyctx
+ck_anyctx resd 1                ; 1 = take a checkpoint trained at another ctx
 stage   resq 1                  ; host copy of one parameter-sized array
 
 section .text
@@ -167,6 +169,13 @@ ck_load:
     add rsi, 16
     jmp .s
 .shaped:
+    ; no weight depends on ctx, only the buffers and the rope table
+    cmp dword [ck_anyctx], 0
+    jne .anyctx
+    mov rcx, [mdl+MD_T]
+    cmp [r12+CK_T], rcx
+    jne .wrong
+.anyctx:
     call staging
     mov rdi, rax
     lea rsi, [d_params]
@@ -246,7 +255,7 @@ ck_load:
 section .rdata
 align 8
 shape   dq CK_L, MD_L, CK_D, MD_D, CK_H, MD_H, CK_KVH, MD_KVH, CK_F, MD_F
-        dq CK_V, MD_V, CK_T, MD_T, CK_NP, MD_NP, -1
+        dq CK_V, MD_V, CK_NP, MD_NP, -1
 section .text
 
 ; rcx = pattern (checkpoints\run\step_*.ckpt), rdx = where the newest one's path

@@ -15,7 +15,7 @@ bits 64
 %include "tokenizer/tok.inc"
 %include "train/train.inc"
 
-extern ExitProcess, SetThreadExecutionState
+extern ExitProcess, SetThreadExecutionState, GetLocalTime
 
 MAXACC equ 1024
 SAMPT  equ 256                  ; samples run on one row this long
@@ -52,6 +52,16 @@ k_topk    db "top_k", 0
 k_gen     db "gen", 0
 k_gcount  db "gen_count", 0
 k_init    db "init", 0
+k_eval    db "eval", 0
+k_vctx    db "val_ctx", 0
+k_newctx  db "newctx", 0
+k_resched db "reschedule", 0
+k_hours   db "hours", 0
+k_until   db "until", 0
+k_lctx    db "long_ctx", 0
+k_ltok    db "long_tokens", 0
+e_vctx    db "val_ctx has to be a multiple of 64, no more than ctx, and divide micro x ctx", 0
+e_sched   db "this run was planned for a different number of steps (did tokens or batch change?). reschedule=1 goes on anyway", 0
 d_data    db "datasets\fineweb\shard_*.tok", 0
 d_val     db "datasets\fineweb\shard_01822.tok", 0
 d_tok     db "datasets\tokenizer.bin", 0
@@ -86,6 +96,10 @@ c_pi      dq 3.141592653589793
 c_nan     dq 0x7ff8000000000000
 c_1e12    dq 1e12
 c_60      dq 60.0
+c_3600    dq 3600.0
+c_zerof   dq 0.0
+; eval=1's position buckets
+edges     dq 0, 32, 128, 512, 1024, 2048, 4096, 8192, 1 << 30
 
 section .bss
 alignb 8
@@ -116,6 +130,21 @@ prompt    resq 1
 slen      resq 1
 temp      resq 1
 topk      resq 1
+evalm     resq 1                ; eval=1: validate the loaded weights and exit
+vctx      resq 1                ; val row length, ctx unless val_ctx is set
+vrows     resq 1                ; val rows per micro-batch
+newctx    resq 1
+resched   resq 1
+hours     resq 1                ; f64, stop (and save) after this long, 0 = run to the end
+start_t   resq 1
+limit     resq 1                ; f64 seconds this session may run, 0 = no limit
+until     resq 1                ; hhmm, 9999 = off
+lctx      resq 1                ; the last long_tokens train at this ctx, 0 = off
+ltok      resq 1
+lstep     resq 1                ; first step of that phase
+inlong    resd 1
+switch    resd 1                ; stopping to change ctx
+local     resb 16               ; SYSTEMTIME
 ; derived
 accum     resq 1
 tps       resq 1                ; tokens per step
@@ -181,15 +210,26 @@ start:
     xor ecx, ecx
     call pool_init
     call preset
+    call phase_check
     call gpu_init
     lea rcx, [k_fast]
     mov edx, 1
     call cfg_int
     mov [mdl_fast], eax
     call model_config
+    cmp dword [inlong], 0
+    je .short
+    mov rax, [lctx]             ; the long phase: longer rows, h and g redone
+    mov [mdl+MD_T], rax
+    mov dword [mdl_recomp], 1
+.short:
     mov ecx, 2
     call model_setup
     call settings
+    cmp dword [inlong], 0
+    je .short2
+    mov qword [newctx], 1
+.short2:
     mov rcx, [tokpath]
     call tok_load
     test eax, eax
@@ -207,6 +247,10 @@ start:
     call buffers
     call dirs
     call resume
+    cmp qword [evalm], 0
+    je .gen
+    call evaluate               ; eval=1 just measures the val loss
+.gen:
     lea rcx, [k_gen]
     xor edx, edx
     call cfg_str
@@ -276,6 +320,74 @@ preset:
     pop rbx
     ret
 
+; long_ctx=N long_tokens=M: the run's last M tokens train at ctx N. the newest
+; checkpoint says which phase we're in, and that has to be known before the
+; buffers get sized
+phase_check:
+    push rbx
+    sub rsp, 32
+    lea rcx, [k_lctx]
+    xor edx, edx
+    call cfg_int
+    mov [lctx], rax
+    test rax, rax
+    jz .out
+    lea rcx, [k_ltok]
+    xor edx, edx
+    call cfg_int
+    mov [ltok], rax
+    lea rcx, [k_batch]
+    mov edx, 131072
+    call cfg_int
+    mov rbx, rax
+    lea rcx, [k_tokens]
+    mov edx, 100000000
+    call cfg_int
+    sub rax, [ltok]
+    add rax, rbx
+    dec rax
+    xor edx, edx
+    div rbx
+    mov [lstep], rax
+    lea rcx, [k_run]
+    mov rdx, [run]
+    call cfg_str
+    mov rbx, rax
+    lea rcx, [ckpat]
+    lea rdx, [s_ckdir]
+    call fmt_str
+    mov rcx, rax
+    mov rdx, rbx
+    call fmt_str
+    mov rcx, rax
+    lea rdx, [s_stepall]
+    call fmt_str
+    mov byte [rax], 0
+    lea rcx, [ckpat]
+    lea rdx, [msg]
+    call ck_latest
+    test eax, eax
+    jz .out
+    lea rcx, [msg]
+    call file_open
+    cmp rax, -1
+    je .out
+    mov rbx, rax
+    mov rcx, rax
+    lea rdx, [hdr]
+    mov r8d, CK_SIZE
+    call file_read
+    mov rcx, rbx
+    call file_close
+    mov rax, [hdr+CK_STEP]
+    cmp rax, [lstep]
+    jb .out
+    mov dword [inlong], 1
+.out:
+    add rsp, 32
+    pop rbx
+    ret
+
 settings:
     sub rsp, 40
     cfgi batch, k_batch, 131072
@@ -338,6 +450,30 @@ settings:
     xor edx, edx
     div rcx
     mov [total], rax
+    cfgi evalm, k_eval, 0
+    cfgi newctx, k_newctx, 0
+    cfgf hours, k_hours, c_zerof
+    cfgi until, k_until, 9999
+    cfgi resched, k_resched, 0
+    ; val rows can be shorter than ctx, e.g. to score on a 2048 model's rows
+    cfgi vctx, k_vctx, 0
+    mov rax, [vctx]
+    test rax, rax
+    jnz .vc
+    mov rax, [mdl+MD_T]
+    mov [vctx], rax
+.vc:
+    cmp rax, [mdl+MD_T]
+    ja .badv
+    test rax, 63
+    jnz .badv
+    mov rcx, rax
+    mov rax, [mdl+MD_M]
+    xor edx, edx
+    div rcx
+    test rdx, rdx
+    jnz .badv
+    mov [vrows], rax
     ; micro-batch layout: tokens, then pos/utok/ust from model_sort
     mov rax, [mdl+MD_T]
     inc rax
@@ -355,6 +491,9 @@ settings:
     mov [mbsz], rax
     add rsp, 40
     ret
+.badv:
+    lea rcx, [e_vctx]
+    call fatal
 
 buffers:
     push rbx
@@ -385,9 +524,9 @@ buffers:
     mov edx, 2
     CU cuEventCreate
     ; validation rows, once: the start of the val file
-    mov rbx, [mdl+MD_T]
+    mov rbx, [vctx]
     inc rbx
-    imul rbx, [mdl+MD_B]
+    imul rbx, [vrows]
     imul rbx, [valb]
     add rbx, rbx
     mov rcx, rbx
@@ -395,9 +534,9 @@ buffers:
     mov [msg], rax              ; borrowed for a moment
     mov rcx, [valpath]
     mov rdx, rax
-    mov r8, [mdl+MD_B]
+    mov r8, [vrows]
     imul r8, [valb]
-    mov r9, [mdl+MD_T]
+    mov r9, [vctx]
     call ld_val
     mov [valchat], rax
     ; what the val loss divides by: every token, or the MASKBIT ones for chat
@@ -409,10 +548,10 @@ buffers:
     je .up
     xor eax, eax
     mov rcx, [msg]
-    mov rdx, [mdl+MD_B]
+    mov rdx, [vrows]
     imul rdx, [valb]            ; rows
 .vrow:
-    mov r8, [mdl+MD_T]
+    mov r8, [vctx]
     lea r9, [rcx+2]
 .vt:
     test word [r9], MASKBIT
@@ -504,6 +643,8 @@ resume:
     call ck_latest
     test eax, eax
     jz .fresh
+    mov rax, [newctx]
+    mov [ck_anyctx], eax
     lea rcx, [msg]
     lea rdx, [hdr]
     call ck_load
@@ -541,6 +682,7 @@ resume:
     test rax, rax
     jz .random
     mov [rsp+32], rax
+    mov dword [ck_anyctx], 1    ; weights only, any ctx will do
     mov rcx, rax
     lea rdx, [hdr]
     call ck_load
@@ -566,6 +708,19 @@ plan:
     push rsi
     push rdi
     sub rsp, 40
+    ; a resume with other tokens or batch would silently reshape the lr schedule
+    cmp qword [step], 0
+    je .sched
+    cmp qword [resched], 0
+    jne .sched
+    mov rax, [hdr+CK_TOTAL]
+    test rax, rax
+    jz .sched
+    cmp rax, [total]
+    je .sched
+    lea rcx, [e_sched]
+    call fatal
+.sched:
     call model_summary
     say "  run "
     mov rcx, [run]
@@ -609,6 +764,10 @@ plan:
     movsd xmm0, [opt+OP_CLIP]
     mov edx, 2
     call print_fixed
+    cmp dword [mdl_muon], 0
+    je .adam
+    say ", muon on the layers"
+.adam:
     cmp dword [mdl_fast], 0
     jne .fast
     say ", naive kernels"
@@ -707,6 +866,8 @@ trainloop:
     call prog_begin
     call time_now
     mov [lastsave], rax
+    mov [start_t], rax
+    call session_limit
     mov rax, [step]
     mov [nrep], rax
     mov ecx, eax
@@ -785,6 +946,28 @@ trainloop:
     je .nctrl
     or r13d, 6
 .nctrl:
+    movsd xmm0, [limit]
+    xorpd xmm1, xmm1
+    comisd xmm0, xmm1
+    jbe .nhours
+    mov rcx, [start_t]
+    call time_since
+    comisd xmm0, [limit]
+    jb .nhours
+    or r13d, 6
+.nhours:
+    cmp qword [lctx], 0
+    je .nphase
+    cmp dword [inlong], 0
+    jne .nphase
+    mov rax, [step]
+    cmp rax, [lstep]
+    jb .nphase
+    cmp rax, [total]
+    jae .nphase
+    mov dword [switch], 1
+    or r13d, 6
+.nphase:
     test r13d, r13d
     jz .fill
     mov rcx, r12
@@ -834,10 +1017,18 @@ trainloop:
     mov rcx, [step]
     call print_dec
     say ", run it again to carry on", 13, 10
+    cmp dword [switch], 0
+    je .bye
+    say "  the next steps are at ctx "
+    mov rcx, [lctx]
+    call print_dec
+    say ", run it again", 13, 10
+.bye:
     mov rcx, [logh]
     call file_close
     call con_restore
     mov ecx, 2
+    add ecx, [switch]           ; 3 = start again to change ctx
     call ExitProcess
 
 ; ecx = buffer. the next step's micro-batches from the loader, each sorted by
@@ -992,6 +1183,46 @@ launch:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; the seconds this session may run: hours=, or until the clock reads until=hhmm
+session_limit:
+    sub rsp, 40
+    movsd xmm0, [hours]
+    mulsd xmm0, [c_3600]
+    movsd [limit], xmm0
+    mov rax, [until]
+    cmp rax, 2400
+    jae .done
+    lea rcx, [local]
+    call GetLocalTime
+    mov rax, [until]
+    xor edx, edx
+    mov ecx, 100
+    div rcx
+    imul rax, rax, 60
+    add rax, rdx                ; the target, minutes after midnight
+    movzx ecx, word [local+8]
+    imul ecx, ecx, 60
+    movzx edx, word [local+10]
+    add ecx, edx
+    sub eax, ecx
+    jg .fwd
+    add eax, 24 * 60
+.fwd:
+    imul eax, eax, 60
+    movzx ecx, word [local+12]
+    sub eax, ecx
+    cvtsi2sd xmm0, eax
+    movsd xmm1, [limit]
+    xorpd xmm2, xmm2
+    comisd xmm1, xmm2
+    jbe .set
+    minsd xmm0, xmm1
+.set:
+    movsd [limit], xmm0
+.done:
+    add rsp, 40
     ret
 
 ; rcx = step index. xmm0 = its learning rate: linear warmup, then cosine down to
@@ -1205,19 +1436,19 @@ note:
     pop rbx
     ret
 
-; val loss over the fixed val rows, then a sample
-validate:
+; the mean loss over the fixed val rows, into stats. d_loss keeps the sums by
+; position in the micro-batch
+val_loss:
     push rbx
     push rsi
-    push rdi
-    sub rsp, 48
+    sub rsp, 40
     mov rcx, [d_loss]
     xor edx, edx
     mov r8, [mdl+MD_M]
     CU cuMemsetD32
-    mov rax, [mdl+MD_B]
+    mov rax, [vrows]
     mov [mb+MB_B], rax
-    mov rax, [mdl+MD_T]
+    mov rax, [vctx]
     mov [mb+MB_T], rax
     mov eax, [valchat]
     mov [mb+MB_FLAGS], eax
@@ -1230,9 +1461,9 @@ validate:
     lea rcx, [mb]
     mov edx, FW_LOSS
     call model_fwd
-    mov rax, [mdl+MD_T]
+    mov rax, [vctx]
     inc rax
-    imul rax, [mdl+MD_B]
+    imul rax, [vrows]
     lea rsi, [rsi+rax*2]
     inc rbx
     jmp .b
@@ -1241,6 +1472,118 @@ validate:
     cvtsi2sd xmm1, qword [valtgt]
     divsd xmm0, xmm1
     movsd [stats+PS_VLOSS], xmm0
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; eval=1: just the val loss of the loaded weights, for plain text also by position
+; in the row
+evaluate:
+    sub rsp, 40
+    call model_summary
+    call val_loss
+    say "  val "
+    movsd xmm0, [stats+PS_VLOSS]
+    mov edx, 4
+    call print_fixed
+    say " over "
+    mov rcx, [valtgt]
+    call print_dec
+    say " targets, rows of "
+    mov rcx, [vctx]
+    call print_dec
+    say 13, 10
+    cmp qword [valchat], 0
+    jne .out
+    call by_position
+.out:
+    call con_restore
+    xor ecx, ecx
+    call ExitProcess
+
+; val loss bucketed by position in the row, to see whether late positions learn
+by_position:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 48
+    mov rcx, [mdl+MD_M]
+    shl rcx, 2
+    call mem_alloc
+    mov rsi, rax
+    mov rcx, rax
+    mov rdx, [d_loss]
+    mov r8, [mdl+MD_M]
+    shl r8, 2
+    call gpu_down
+    lea rdi, [edges]
+.bucket:
+    mov r12, [rdi]              ; [r12, r13)
+    mov r13, [rdi+8]
+    cmp r12, [vctx]
+    jae .done
+    cmp r13, [vctx]
+    cmova r13, [vctx]
+    xorpd xmm0, xmm0
+    xor ebx, ebx                ; positions summed
+    xor ecx, ecx                ; row in the micro-batch
+.r:
+    cmp rcx, [vrows]
+    jae .show
+    mov rax, rcx
+    imul rax, [vctx]
+    mov rdx, r12
+.p:
+    cmp rdx, r13
+    jae .nr
+    lea r8, [rax+rdx]
+    cvtss2sd xmm1, [rsi+r8*4]
+    addsd xmm0, xmm1
+    inc rbx
+    inc rdx
+    jmp .p
+.nr:
+    inc rcx
+    jmp .r
+.show:
+    imul rbx, [valb]
+    cvtsi2sd xmm1, rbx
+    divsd xmm0, xmm1
+    movsd [rsp+32], xmm0
+    say "    positions "
+    mov rcx, r12
+    call print_dec
+    say "-"
+    lea rcx, [r13-1]
+    call print_dec
+    say ": "
+    movsd xmm0, [rsp+32]
+    mov edx, 4
+    call print_fixed
+    say 13, 10
+    add rdi, 8
+    jmp .bucket
+.done:
+    mov rcx, rsi
+    call mem_free
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; val loss, then a sample
+validate:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 48
+    call val_loss
     lea rdi, [msg]
     emit "  ", 27, "[36mval ", 27, "[0m"
     mov rcx, rdi

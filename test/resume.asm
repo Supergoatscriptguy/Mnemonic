@@ -4,7 +4,9 @@
 ; from the real ones, so the runs cross files. the stop is past the val (and the sample) at 20,
 ; so the rng and val loss in the checkpoint have been used by then.
 ; then all of it again with fp8=1 adam16=1: the fp8 weight copies get rebuilt on
-; load, and the bf16 moments go through the f32 ones in the checkpoint
+; load, and the bf16 moments go through the f32 ones in the checkpoint. and again
+; with muon=1, whose momentum sits in adam's m. last, a straight run with
+; recompute=1 on two streams has to end on the same bytes as the fp8 one
 default rel
 bits 64
 %include "lib.inc"
@@ -41,11 +43,31 @@ log_d    db "logs\restest_d.log", 0
 mid_d    db "checkpoints\restest_d\step_00000023.ckpt", 0
 end_c    db "checkpoints\restest_c\step_00000040.ckpt", 0
 end_d    db "checkpoints\restest_d\step_00000040.ckpt", 0
+run_e    db "bin\train.exe tiny run=restest_e data=scratch\restest\*.tok fp8=1 adam16=1 muon=1", 0
+run_f1   db "bin\train.exe tiny run=restest_f data=scratch\restest\*.tok stop_at=23 fp8=1 adam16=1 muon=1", 0
+run_f2   db "bin\train.exe tiny run=restest_f data=scratch\restest\*.tok fp8=1 adam16=1 muon=1", 0
+pat_e    db "checkpoints\restest_e\*.ckpt", 0
+pat_f    db "checkpoints\restest_f\*.ckpt", 0
+log_e    db "logs\restest_e.log", 0
+log_f    db "logs\restest_f.log", 0
+mid_f    db "checkpoints\restest_f\step_00000023.ckpt", 0
+end_e    db "checkpoints\restest_e\step_00000040.ckpt", 0
+end_f    db "checkpoints\restest_f\step_00000040.ckpt", 0
+run_g    db "bin\train.exe tiny run=restest_g data=scratch\restest\*.tok fp8=1 adam16=1 recompute=1 streams=2", 0
+pat_g    db "checkpoints\restest_g\*.ckpt", 0
+log_g    db "logs\restest_g.log", 0
+end_g    db "checkpoints\restest_g\step_00000040.ckpt", 0
+m_recomp db "recompute=1 on two streams ends on the same bytes", 0
+run_h    db "bin\train.exe tiny run=restest_h data=scratch\restest\*.tok long_ctx=256 long_tokens=20480", 0
+pat_h    db "checkpoints\restest_h\*.ckpt", 0
+log_h    db "logs\restest_h.log", 0
+end_h    db "checkpoints\restest_h\step_00000040.ckpt", 0
 align 8
 ; a round: straight run, stopped run, resumed run, their checkpoint patterns and
 ; logs, the stopped run's checkpoint, and the two final ones
 set_bf   dq run_a, run_b1, run_b2, pat_a, pat_b, log_a, log_b, mid_b, end_a, end_b
 set_fp8  dq run_c, run_d1, run_d2, pat_c, pat_d, log_c, log_d, mid_d, end_c, end_d
+set_muon dq run_e, run_f1, run_f2, pat_e, pat_f, log_e, log_f, mid_f, end_e, end_f
 
 section .bss
 alignb 8
@@ -72,7 +94,54 @@ start:
     say "fp8=1 adam16=1", 13, 10
     lea rcx, [set_fp8]
     call round
+    say "muon=1", 13, 10
+    lea rcx, [set_muon]
+    call round
+    say "recompute=1", 13, 10
+    call recomputed
+    say "long_ctx=256 for the second half", 13, 10
+    call phased
     jmp t_done
+
+; the same command twice: stops with 3 where the long phase starts, then finishes
+phased:
+    sub rsp, 40
+    lea rcx, [pat_h]
+    call wipe
+    lea rcx, [log_h]
+    call file_delete
+    lea rcx, [run_h]
+    call run
+    cmp eax, 3
+    check e, "first run stops where the phase starts and exits with 3"
+    lea rcx, [run_h]
+    call run
+    test eax, eax
+    check z, "second run finishes at the long ctx"
+    lea rcx, [end_h]
+    call file_exists
+    test eax, eax
+    check nz, "with its final checkpoint"
+    add rsp, 40
+    ret
+
+; a straight recompute=1 run against the fp8 round's straight run
+recomputed:
+    sub rsp, 40
+    lea rcx, [pat_g]
+    call wipe
+    lea rcx, [log_g]
+    call file_delete
+    lea rcx, [run_g]
+    call run
+    test eax, eax
+    check z, "straight run with recompute=1"
+    lea rcx, [end_c]
+    lea rdx, [end_g]
+    lea r8, [m_recomp]
+    call same
+    add rsp, 40
+    ret
 
 section .rdata
 m_same db "both end on the same weights, adam state, step, data position and rng, bit for bit", 0
@@ -121,12 +190,29 @@ round:
     test eax, eax
     check nz, "and it really started at 23 (its log says so)"
 
-    ; same bytes, apart from the wall clock time in the header
     mov rcx, [rbx+64]
+    mov rdx, [rbx+72]
+    lea r8, [m_same]
+    call same
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx, rdx = two checkpoints, r8 = the check's name. same bytes, apart from the
+; wall clock time in the header
+same:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rbx, r8
+    mov rsi, rdx
     call file_read_all
     mov [fa], rax
     mov [sza], rdx
-    mov rcx, [rbx+72]
+    mov rcx, rsi
     call file_read_all
     mov [fb], rax
     xor ecx, ecx
@@ -143,7 +229,7 @@ round:
     sete cl
 .diff:
     movzx ecx, cl
-    lea rdx, [m_same]
+    mov rdx, rbx
     call t_ok
     add rsp, 32
     pop rdi

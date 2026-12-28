@@ -1,0 +1,658 @@
+; muon=1: one optimizer step on a tiny model from a random gradient, against the same
+; math on the cpu with every bf16 rounding redone (the matmuls only differ in the
+; order they add). E and the norm weights go through adam as before. then the same
+; step again, bit for bit
+; uses: gpu\cuda gpu\kernels model\model
+default rel
+bits 64
+%include "lib.inc"
+%include "gpu/cuda.inc"
+%include "model/model.inc"
+%include "test/check.inc"
+
+TD    equ 128                   ; and QD = KVD = TD (2 heads, 2 kv heads of 64)
+TF    equ 384                   ; so the gate and up blocks are tall
+TV    equ 512
+E     equ TV * TD
+QKV   equ 3 * TD
+NDEC  equ E + TD * (QKV + TD + 3 * TF)
+NP    equ NDEC + 3 * TD
+NKMAX equ TF * TD
+SMAX  equ TD
+
+section .rdata
+align 8
+opt     dq 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0      ; lr, b1, b2, eps, wd, clip
+c_gstd  dq 1e-2                 ; big enough that clipping kicks in
+c_beta  dd 0.95
+c_one   dd 1.0
+c_eps6  dd 1.0e-6
+c_eps7  dd 1.0e-7
+c_na    dd 3.4445
+c_nb    dd -4.7750
+c_nc    dd 2.0315
+c_mscl  dq 0.2
+c_done  dq 1.0
+; (offset, rows, cols) of every muon block
+blocks  dq E,                   TD, TD          ; q
+        dq E + TD*TD,           TD, TD          ; k
+        dq E + 2*TD*TD,         TD, TD          ; v
+        dq E + QKV*TD,          TD, TD          ; o
+        dq E + (QKV+TD)*TD,     TF, TD          ; gate
+        dq E + (QKV+TD+TF)*TD,  TF, TD          ; up
+        dq E + (QKV+TD+2*TF)*TD, TD, TF         ; down
+NBLOCKS equ 7
+
+section .bss
+alignb 16
+hg      resd NP                 ; the gradient
+hw0     resd NP                 ; weights before
+hw1     resd NP                 ; after, from the gpu
+hwx     resd NP                 ; after, from the cpu
+hbf     resw NP
+gx      resd NKMAX
+gy      resd NKMAX
+gr      resd NKMAX
+ga      resd SMAX * SMAX
+gt      resd SMAX * SMAX
+gb      resd SMAX * SMAX
+rng     resb RNG_SIZE
+coef    resd 1                  ; clip factor, f32
+nlrwd   resd 1                  ; -lr wd
+nlrsc   resd 1
+worst   resq 1
+
+section .text
+
+global start
+start:
+    sub rsp, 40
+    call lib_init
+    call gpu_init
+    xor ecx, ecx
+    call pool_init
+    call model_config           ; no config: the muon defaults
+    mov qword [mdl+MD_L], 1
+    mov qword [mdl+MD_D], TD
+    mov qword [mdl+MD_H], 2
+    mov qword [mdl+MD_KVH], 2
+    mov qword [mdl+MD_F], TF
+    mov qword [mdl+MD_V], TV
+    mov qword [mdl+MD_T], 64
+    mov qword [mdl+MD_B], 2
+    mov dword [mdl_fast], 1
+    mov dword [mdl_adam16], 1
+    mov dword [mdl_muon], 1
+    mov ecx, 2
+    call model_setup
+    cmp qword [mdl+MD_NP], NP
+    check e, "param count as expected"
+    mov ecx, 7
+    call model_init
+
+    ; a random gradient, the same each time
+    lea rcx, [rng]
+    mov edx, 5
+    call rng_seed
+    xor ebx, ebx
+.g:
+    lea rcx, [rng]
+    call rng_normal
+    mulsd xmm0, [c_gstd]
+    cvtsd2ss xmm0, xmm0
+    lea rax, [hg]
+    movss [rax+rbx*4], xmm0
+    inc ebx
+    cmp ebx, NP
+    jb .g
+
+    lea rcx, [hw0]
+    call get_w
+    call gpu_step
+    lea rcx, [hw1]
+    call get_w
+
+    call reference
+
+    ; muon blocks: |gpu - cpu| / |cpu step|, the worst one
+    xorpd xmm0, xmm0
+    movsd [worst], xmm0
+    xor ebx, ebx
+.blk:
+    imul rax, rbx, 24
+    lea rcx, [blocks]
+    add rcx, rax
+    mov rax, [rcx+8]
+    imul rax, [rcx+16]
+    mov rdx, rax                ; elements
+    mov rcx, [rcx]              ; offset
+    call block_err
+    maxsd xmm0, [worst]
+    movsd [worst], xmm0
+    inc ebx
+    cmp ebx, NBLOCKS
+    jb .blk
+    movsd xmm0, [worst]
+    ; newton-schulz blows up the accumulation order in the tiny singular values
+    close_to 0.0, 2e-2, "muon blocks vs the cpu: worst |diff| / |step|"
+
+    ; adam's side: E and the norms
+    xorpd xmm0, xmm0
+    xor ecx, ecx
+    mov rdx, E
+    call maxdiff
+    mov rcx, NDEC
+    mov rdx, NP - NDEC
+    call maxdiff
+    close_to 0.0, 1e-6, "adam on E and the norms matches the cpu (max abs diff)"
+
+    ; the bf16 copy follows the new weights
+    lea rcx, [hbf]
+    mov rdx, [d_bf]
+    mov r8d, NP * 2
+    call gpu_down
+    xor ecx, ecx
+    xor ebx, ebx                ; mismatches
+.bfc:
+    lea rax, [hw1]
+    mov eax, [rax+rcx*4]
+    mov edx, eax
+    shr edx, 16
+    and edx, 1
+    lea eax, [rax+rdx+0x7fff]
+    shr eax, 16
+    lea rdx, [hbf]
+    cmp ax, [rdx+rcx*2]
+    je .bfok
+    inc ebx
+.bfok:
+    inc ecx
+    cmp ecx, NP
+    jb .bfc
+    test ebx, ebx
+    check z, "the bf16 copy is the new weights rounded"
+
+    ; and it's deterministic
+    mov rcx, [d_params]
+    lea rdx, [hw0]
+    mov r8d, NP * 4
+    call gpu_up
+    call model_adam0
+    call gpu_step
+    lea rcx, [hwx]              ; reused, the reference is done with it
+    call get_w
+    lea rsi, [hwx]
+    lea rdi, [hw1]
+    mov ecx, NP
+    repe cmpsd
+    check e, "the same step twice: the same weights, bit for bit"
+    jmp t_done
+
+; upload the gradient and take step 1
+gpu_step:
+    sub rsp, 40
+    mov rcx, [d_grad]
+    lea rdx, [hg]
+    mov r8d, NP * 4
+    call gpu_up
+    lea rcx, [opt]
+    mov edx, 1
+    call model_step
+    call gpu_sync
+    add rsp, 40
+    ret
+
+; rcx = host buffer for the weights
+get_w:
+    sub rsp, 40
+    mov rdx, [d_params]
+    mov r8d, NP * 4
+    call gpu_down
+    add rsp, 40
+    ret
+
+; xmm0 = f64 -> eax = it rounded to bf16, as f32 bits
+rbf:
+    cvtsd2ss xmm0, xmm0
+rbf32:                          ; or from xmm0 = f32
+    movd eax, xmm0
+    mov edx, eax
+    shr edx, 16
+    and edx, 1
+    lea eax, [rax+rdx+0x7fff]
+    and eax, 0xffff0000
+    ret
+
+; rcx = a, r8 = stride a (bytes), rdx = b, r9 = stride b, r10d = len.
+; xmm0 = their dot product in f64
+dot:
+    xorpd xmm0, xmm0
+.l:
+    cvtss2sd xmm1, [rcx]
+    cvtss2sd xmm2, [rdx]
+    mulsd xmm1, xmm2
+    addsd xmm0, xmm1
+    add rcx, r8
+    add rdx, r9
+    dec r10d
+    jnz .l
+    ret
+
+; the whole step into hwx
+reference:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    ; clip factor from |g|^2, in f32 like the kernel
+    xorpd xmm0, xmm0
+    xor ecx, ecx
+    lea rax, [hg]
+.n:
+    cvtss2sd xmm1, [rax+rcx*4]
+    mulsd xmm1, xmm1
+    addsd xmm0, xmm1
+    inc ecx
+    cmp ecx, NP
+    jb .n
+    cvtsd2ss xmm0, xmm0
+    sqrtss xmm0, xmm0
+    addss xmm0, [c_eps6]
+    movss xmm1, [c_one]
+    divss xmm1, xmm0
+    minss xmm1, [c_one]
+    movss [coef], xmm1
+    ; -lr wd
+    cvtsd2ss xmm0, [opt+OP_LR]
+    cvtsd2ss xmm1, [opt+OP_WD]
+    mulss xmm0, xmm1
+    pxor xmm1, xmm1
+    subss xmm1, xmm0
+    movss [nlrwd], xmm1
+    lea rsi, [hw0]
+    lea rdi, [hwx]
+    mov ecx, NP
+    rep movsd
+    xor ebx, ebx
+.b:
+    imul rax, rbx, 24
+    lea rcx, [blocks]
+    add rcx, rax
+    mov rdx, [rcx+8]
+    mov r8, [rcx+16]
+    mov rcx, [rcx]
+    call ref_block
+    inc ebx
+    cmp ebx, NBLOCKS
+    jb .b
+    xor ecx, ecx
+    mov rdx, E
+    mov r8d, 1                  ; E decays, the norms don't
+    call ref_adam
+    mov rcx, NDEC
+    mov rdx, NP - NDEC
+    xor r8d, r8d
+    call ref_adam
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = first param, rdx = count, r8d = decay. adamw16 step 1 (m, v from zero)
+ref_adam:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    sub rsp, 8
+    mov rbx, rcx
+    lea rsi, [rcx+rdx]          ; end
+    mov r12d, r8d
+    ; bias corrections for t = 1: 1/(1-b)
+    movsd xmm5, [c_done]
+    subsd xmm5, [opt+OP_B1]
+    movsd xmm4, [c_done]
+    divsd xmm4, xmm5
+    cvtsd2ss xmm4, xmm4         ; bc1
+    movsd xmm5, [c_done]
+    subsd xmm5, [opt+OP_B2]
+    movsd xmm3, [c_done]
+    divsd xmm3, xmm5
+    cvtsd2ss xmm3, xmm3         ; bc2
+.p:
+    cmp rbx, rsi
+    jae .done
+    lea rax, [hg]
+    movss xmm0, [rax+rbx*4]
+    mulss xmm0, [coef]          ; g
+    cvtsd2ss xmm1, [opt+OP_B1]
+    movss xmm5, [c_one]
+    subss xmm5, xmm1
+    mulss xmm5, xmm0            ; m = (1-b1) g
+    movaps xmm1, xmm0
+    mulss xmm1, xmm0            ; g^2
+    cvtsd2ss xmm2, [opt+OP_B2]
+    movss xmm0, [c_one]
+    subss xmm0, xmm2
+    mulss xmm1, xmm0            ; v = (1-b2) g^2
+    mulss xmm1, xmm3            ; vhat
+    sqrtss xmm1, xmm1
+    cvtsd2ss xmm2, [opt+OP_EPS]
+    addss xmm1, xmm2
+    mulss xmm5, xmm4            ; mhat
+    divss xmm5, xmm1
+    lea rax, [hwx]
+    movss xmm0, [rax+rbx*4]
+    test r12d, r12d
+    jz .nd
+    movaps xmm1, xmm0
+    vfmadd231ss xmm0, xmm1, [nlrwd]
+.nd:
+    cvtsd2ss xmm1, [opt+OP_LR]
+    pxor xmm2, xmm2
+    subss xmm2, xmm1
+    vfmadd231ss xmm0, xmm5, xmm2        ; p - lr mhat / (sqrt vhat + eps)
+    movss [rax+rbx*4], xmm0
+    inc rbx
+    jmp .p
+.done:
+    add rsp, 8
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = offset, rdx = rows, r8 = cols. momentum from zero, newton-schulz, apply.
+; rows r14 = short side, r15 = long side
+ref_block:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 56                 ; [rsp+32] = elements, [rsp+40] = iteration
+    mov rbx, rcx
+    mov r12, rdx
+    mov r13, r8
+    mov r14, rdx
+    mov r15, r8
+    cmp rdx, r8
+    jbe .dims
+    mov r14, r8
+    mov r15, rdx
+.dims:
+    mov rax, r12
+    imul rax, r13
+    mov [rsp+32], rax
+    ; x = g + beta g (nesterov, m = g on step 1), then |x|^2
+    xorpd xmm3, xmm3
+    xor ecx, ecx
+.x:
+    lea rax, [hg]
+    lea rax, [rax+rbx*4]
+    movss xmm0, [rax+rcx*4]
+    mulss xmm0, [coef]
+    movss xmm1, [c_beta]
+    vfmadd213ss xmm1, xmm0, xmm0        ; beta g + g
+    lea rax, [gr]
+    movss [rax+rcx*4], xmm1
+    cvtss2sd xmm1, xmm1
+    mulsd xmm1, xmm1
+    addsd xmm3, xmm1
+    inc ecx
+    cmp rcx, [rsp+32]
+    jb .x
+    cvtsd2ss xmm3, xmm3
+    sqrtss xmm3, xmm3
+    addss xmm3, [c_eps7]
+    movss xmm4, [c_one]
+    divss xmm4, xmm3            ; 1/|x|
+    xor ecx, ecx
+.u:
+    lea rax, [gr]
+    movss xmm0, [rax+rcx*4]
+    mulss xmm0, xmm4
+    call rbf32
+    lea rdx, [gx]
+    mov [rdx+rcx*4], eax
+    inc ecx
+    cmp rcx, [rsp+32]
+    jb .u
+
+    mov qword [rsp+40], 0
+.it:
+    cmp qword [rsp+40], 5
+    jae .upd
+    ; A = gram matrix of the short side
+    xor esi, esi                ; i
+.ai:
+    xor edi, edi                ; j
+.aj:
+    cmp r12, r13
+    ja .at
+    ; rows i and j of X
+    mov rax, rsi
+    imul rax, r13
+    lea rcx, [gx]
+    lea rcx, [rcx+rax*4]
+    mov rax, rdi
+    imul rax, r13
+    lea rdx, [gx]
+    lea rdx, [rdx+rax*4]
+    mov r8d, 4
+    mov r9d, 4
+    mov r10d, r13d
+    jmp .ad
+.at:
+    ; columns i and j
+    lea rcx, [gx]
+    lea rcx, [rcx+rsi*4]
+    lea rdx, [gx]
+    lea rdx, [rdx+rdi*4]
+    lea r8, [r13*4]
+    mov r9, r8
+    mov r10d, r12d
+.ad:
+    call dot
+    call rbf
+    mov rcx, rsi
+    imul rcx, r14
+    add rcx, rdi
+    lea rdx, [ga]
+    mov [rdx+rcx*4], eax
+    ; T = cA + bI
+    movd xmm0, eax
+    mulss xmm0, [c_nc]
+    cmp rsi, rdi
+    jne .td
+    movss xmm0, [c_nc]
+    movd xmm1, eax
+    vfmadd213ss xmm0, xmm1, [c_nb]
+.td:
+    call rbf32
+    lea rdx, [gt]
+    mov [rdx+rcx*4], eax
+    inc edi
+    cmp rdi, r14
+    jb .aj
+    inc esi
+    cmp rsi, r14
+    jb .ai
+    ; B = T A^T
+    xor esi, esi
+.bi:
+    xor edi, edi
+.bj:
+    mov rax, rsi
+    imul rax, r14
+    lea rcx, [gt]
+    lea rcx, [rcx+rax*4]
+    mov rax, rdi
+    imul rax, r14
+    lea rdx, [ga]
+    lea rdx, [rdx+rax*4]
+    mov r8d, 4
+    mov r9d, 4
+    mov r10d, r14d
+    call dot
+    call rbf
+    mov rcx, rsi
+    imul rcx, r14
+    add rcx, rdi
+    lea rdx, [gb]
+    mov [rdx+rcx*4], eax
+    inc edi
+    cmp rdi, r14
+    jb .bj
+    inc esi
+    cmp rsi, r14
+    jb .bi
+    ; X' = aX + B X, or aX + X B^T for a tall one. rows rsi, cols rdi
+    xor esi, esi
+.yi:
+    xor edi, edi
+.yj:
+    cmp r12, r13
+    ja .yt
+    ; row i of B with column j of X
+    mov rax, rsi
+    imul rax, r14
+    lea rcx, [gb]
+    lea rcx, [rcx+rax*4]
+    lea rdx, [gx]
+    lea rdx, [rdx+rdi*4]
+    mov r8d, 4
+    lea r9, [r13*4]
+    mov r10d, r14d
+    jmp .yd
+.yt:
+    ; row i of X with row j of B
+    mov rax, rsi
+    imul rax, r13
+    lea rcx, [gx]
+    lea rcx, [rcx+rax*4]
+    mov rax, rdi
+    imul rax, r14
+    lea rdx, [gb]
+    lea rdx, [rdx+rax*4]
+    mov r8d, 4
+    mov r9d, 4
+    mov r10d, r14d
+.yd:
+    call dot
+    mov rcx, rsi
+    imul rcx, r13
+    add rcx, rdi
+    lea rax, [gx]
+    movss xmm1, [rax+rcx*4]
+    mulss xmm1, [c_na]
+    cvtss2sd xmm1, xmm1
+    addsd xmm0, xmm1
+    call rbf
+    lea rdx, [gy]
+    mov [rdx+rcx*4], eax
+    inc edi
+    cmp rdi, r13
+    jb .yj
+    inc esi
+    cmp rsi, r12
+    jb .yi
+    lea rsi, [gy]
+    lea rdi, [gx]
+    mov rcx, [rsp+32]
+    rep movsd
+    inc qword [rsp+40]
+    jmp .it
+.upd:
+    ; -lr 0.2 sqrt(long side)
+    cvtsi2sd xmm0, r15
+    sqrtsd xmm0, xmm0
+    mulsd xmm0, [c_mscl]
+    cvtsd2ss xmm0, xmm0
+    cvtsd2ss xmm1, [opt+OP_LR]
+    mulss xmm0, xmm1
+    pxor xmm1, xmm1
+    subss xmm1, xmm0
+    movss [nlrsc], xmm1
+    xor ecx, ecx
+.w:
+    lea rax, [hwx]
+    lea rax, [rax+rbx*4]
+    movss xmm0, [rax+rcx*4]
+    movaps xmm2, xmm0
+    vfmadd231ss xmm0, xmm2, [nlrwd]     ; w - lr wd w
+    lea rdx, [gx]
+    movss xmm1, [rdx+rcx*4]
+    vfmadd231ss xmm0, xmm1, [nlrsc]
+    movss [rax+rcx*4], xmm0
+    inc ecx
+    cmp rcx, [rsp+32]
+    jb .w
+    add rsp, 56
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = offset, rdx = count. xmm0 = |gpu - cpu| / |cpu - before| over those params
+block_err:
+    xorpd xmm0, xmm0
+    xorpd xmm1, xmm1
+    lea r8, [rcx*4]
+    lea r9, [hw1]
+    add r9, r8
+    lea r10, [hwx]
+    add r10, r8
+    lea r11, [hw0]
+    add r11, r8
+    xor ecx, ecx
+.l:
+    cvtss2sd xmm2, [r9+rcx*4]
+    cvtss2sd xmm3, [r10+rcx*4]
+    cvtss2sd xmm4, [r11+rcx*4]
+    subsd xmm2, xmm3
+    mulsd xmm2, xmm2
+    addsd xmm0, xmm2
+    subsd xmm3, xmm4
+    mulsd xmm3, xmm3
+    addsd xmm1, xmm3
+    inc ecx
+    cmp rcx, rdx
+    jb .l
+    divsd xmm0, xmm1
+    sqrtsd xmm0, xmm0
+    ret
+
+; rcx = offset, rdx = count, xmm0 = max so far. xmm0 = max |gpu - cpu|
+maxdiff:
+    lea r8, [rcx*4]
+    lea r9, [hw1]
+    add r9, r8
+    lea r10, [hwx]
+    add r10, r8
+    xor ecx, ecx
+.l:
+    cvtss2sd xmm1, [r9+rcx*4]
+    cvtss2sd xmm2, [r10+rcx*4]
+    subsd xmm1, xmm2
+    movq rax, xmm1
+    btr rax, 63
+    movq xmm1, rax
+    ucomisd xmm0, xmm0          ; keep a nan once there is one
+    jp .n
+    maxsd xmm0, xmm1
+.n:
+    inc ecx
+    cmp rcx, rdx
+    jb .l
+    ret

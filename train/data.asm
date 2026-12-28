@@ -29,6 +29,7 @@ ld_off    resq 1                ; and its first token
 ld_chat   resq 1                ; 1 = chat files, MASKBIT marks the targets
 ld_ctx    resq 1                ; the model's ctx, packed files have to match
 vchat     resq 1
+keepctx   resq 1
 names     resq MAXF
 base      resq 1                ; mapped file, 0 = none
 mapped    resq 1                ; which one
@@ -254,8 +255,14 @@ ld_val:
     mov qword [base], 0
     mov qword [mapped], -1
 .map:
+    ; a packed val file has to match its own rows, which val_ctx can make shorter
+    mov rax, [ld_ctx]
+    mov [keepctx], rax
+    mov [ld_ctx], r13
     mov rcx, rbx
     call mapfile
+    mov rax, [keepctx]
+    mov [ld_ctx], rax
     mov rax, [ld_chat]
     mov [vchat], rax
     mov rax, r12
