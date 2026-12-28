@@ -1,8 +1,6 @@
 // checks the webassembly engine against the x86 one (bin\chat).
 //   node site\test.mjs [model=models\mnemonic-q8.mnm] [rows=1] [threads=all] [docs=2000] [tol=5e-4]
 //     [val=datasets\chat\val2048.tok] [q="Hi! Who are you?"] [max=60]
-// a math model wants val=datasets\math\valpack6.tok: on chat text its loss is ~11.6, and
-// the engines' int8 rounding drifts further apart up there
 // tol is how far the two losses may be apart. int4 needs more: the engines' int4 math
 // lands ~8e-4 apart on the 126M, against ~1e-5 for int8
 // the wasm runs exactly as on the page: one driver, helpers in worker threads,

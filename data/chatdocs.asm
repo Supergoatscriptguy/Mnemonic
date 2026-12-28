@@ -11,7 +11,7 @@ bits 64
 
 extern ExitProcess
 
-MAXMSG equ 1 << 22            ; messages in one file (mathgen's sets have millions)
+MAXMSG equ 1 << 22            ; messages in one file (generated sets can have millions)
 
 section .rdata
 k_user   db "user:"

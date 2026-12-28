@@ -3,8 +3,7 @@ setlocal
 rem mkollama checkpoint tag ctx [name] [modelfile]   e.g. mkollama checkpoints\chatid\step_00000306.ckpt 126m 1024
 rem bin\gguf turns the checkpoint into models\mnemonic-<tag>-{q8_0,q4_0,f16}.gguf, then these
 rem become the ollama models <name>:<tag> (q8_0), <name>:<tag>-q4_0 and <name>:<tag>-f16.
-rem name defaults to mnemonic. chat\Modelfile has the chat template and the sampling settings,
-rem math\Modelfile the same template, greedy
+rem name defaults to mnemonic. chat\Modelfile has the chat template and the sampling settings
 pushd "%~dp0"
 if "%~3"=="" (echo usage: mkollama checkpoint tag ctx [name] [modelfile]& popd& exit /b 1)
 set NAME=%~4

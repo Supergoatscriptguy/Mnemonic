@@ -425,7 +425,7 @@ block_task:
     jae .bnext
     cmp qword [dig3n], 0
     je .nd
-    mov rax, r14                ; hashed, so it can't line up with mathgen's topic order
+    mov rax, r14                ; hashed, so it can't line up with the order the file was written in
     mov rcx, 0x9e3779b97f4a7c15
     imul rax, rcx
     shr rax, 32

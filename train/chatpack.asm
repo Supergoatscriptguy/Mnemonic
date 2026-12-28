@@ -20,7 +20,7 @@ bits 64
 extern ExitProcess
 
 MAXIN  equ 64
-MAXCV  equ 16 << 20             ; conversations, repeats included (mathgen's sets are millions)
+MAXCV  equ 16 << 20             ; conversations, repeats included (generated sets can be millions)
 WINDOW equ 1024                  ; how far ahead to look for one that fits
 CHUNK  equ 32 << 20             ; output buffer
 
