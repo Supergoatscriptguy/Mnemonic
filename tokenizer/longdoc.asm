@@ -1,9 +1,10 @@
-; longdoc [val.tok full.tok trunc.tok [docs]]
-; the long context test. val documents of at least 4096 tokens, cut to their first
-; 4096 (bos + 4095), with the second half as the targets (MASKBIT, like chat files):
-;   full.tok    rows of 4096, every target sees the whole prefix
-;   trunc.tok   the same targets in 2048 token windows 256 apart, each window's last
-;               256 being targets, so a target sees 1792..2047 tokens back
+; longdoc [val.tok full.tok trunc.tok [docs [long short]]]
+; the long context test. val documents of at least long (4096) tokens, cut to their
+; first long (bos included), with the tokens past short (2048) as the targets (MASKBIT,
+; like chat files):
+;   full.tok    rows of long, every target sees the whole prefix
+;   trunc.tok   the same targets in short token windows 256 apart, each window's last
+;               256 being targets, so a target sees short-256..short-1 tokens back
 ; score both with bin\train <preset> init=... eval=1 val=<file> val_ctx= val_rows=
 ; (val_rows as printed at the end, the same targets either way)
 ; uses: tokenizer\tok tokenizer\pretok
@@ -14,10 +15,7 @@ bits 64
 
 extern ExitProcess
 
-LTOK   equ 4096
-STOK  equ 2048
 STRIDE equ 256
-NWIN   equ (LTOK - STOK) / STRIDE
 
 section .rdata
 d_val    db "datasets\fineweb\val_clean.tok", 0
@@ -26,6 +24,7 @@ d_trunc  db "datasets\fineweb\long2048.tok", 0
 e_open   db "can't read the val file", 0
 e_none   db "no documents that long", 0
 e_write  db "couldn't write", 0
+e_lens   db "long and short have to be multiples of 256, long the bigger", 0
 
 section .bss
 alignb 8
@@ -38,6 +37,9 @@ vn       resq 1
 full     resq 1                 ; output buffers, header first
 trunc    resq 1
 ndocs    resq 1                 ; taken
+ltok     resq 1                 ; row length of the full file
+stok     resq 1                 ; and of the windows
+nwin     resq 1                 ; windows per doc
 hdr      resb TF_SIZE
 
 section .text
@@ -53,6 +55,8 @@ start:
     lea rax, [d_trunc]
     mov [p_trunc], rax
     mov qword [want], 200
+    mov qword [ltok], 4096
+    mov qword [stok], 2048
     cmp qword [argc], 4
     jb .args
     mov rax, [argv+8]
@@ -66,7 +70,28 @@ start:
     mov rcx, [argv+32]
     call parse_int
     mov [want], rax
+    cmp qword [argc], 7
+    jb .args
+    mov rcx, [argv+40]
+    call parse_int
+    mov [ltok], rax
+    mov rcx, [argv+48]
+    call parse_int
+    mov [stok], rax
 .args:
+    mov rax, [ltok]
+    or rax, [stok]
+    test rax, STRIDE - 1
+    jnz .lens
+    mov rax, [ltok]
+    sub rax, [stok]
+    jbe .lens
+    cmp qword [stok], STRIDE
+    jb .lens
+    xor edx, edx
+    mov ecx, STRIDE
+    div rcx
+    mov [nwin], rax
     mov rcx, [p_val]
     call file_map
     test rax, rax
@@ -88,12 +113,15 @@ start:
 
     ; room for every wanted doc, plus one bos at the end
     mov rcx, [want]
-    imul rcx, LTOK * 2
+    imul rcx, [ltok]
+    add rcx, rcx
     add rcx, TF_SIZE + 2
     call mem_alloc
     mov [full], rax
     mov rcx, [want]
-    imul rcx, NWIN * STOK * 2
+    imul rcx, [nwin]
+    imul rcx, [stok]
+    add rcx, rcx
     add rcx, TF_SIZE + 2
     call mem_alloc
     mov [trunc], rax
@@ -107,21 +135,28 @@ start:
     mov rcx, [full]
     mov rdx, [p_full]
     mov r8, [ndocs]
-    imul r8, LTOK
+    imul r8, [ltok]
     call emit_file
     mov rcx, [trunc]
     mov rdx, [p_trunc]
     mov r8, [ndocs]
-    imul r8, NWIN * STOK
+    imul r8, [nwin]
+    imul r8, [stok]
     call emit_file
     mov rcx, [ndocs]
     call print_dec
-    say " documents. score them with val_ctx=4096 val_rows="
+    say " documents. score them with val_ctx="
+    mov rcx, [ltok]
+    call print_dec
+    say " val_rows="
     mov rcx, [ndocs]
     call print_dec
-    say " and val_ctx=2048 val_rows="
+    say " and val_ctx="
+    mov rcx, [stok]
+    call print_dec
+    say " val_rows="
     mov rcx, [ndocs]
-    imul rcx, NWIN
+    imul rcx, [nwin]
     call print_dec
     say 13, 10
     xor ecx, ecx
@@ -129,8 +164,11 @@ start:
 .bad:
     lea rcx, [e_open]
     call fatal
+.lens:
+    lea rcx, [e_lens]
+    call fatal
 
-; the first `want` docs of at least LTOK tokens (bos included) into both buffers
+; the first `want` docs of at least ltok tokens (bos included) into both buffers
 collect:
     push rbx
     push rsi
@@ -158,36 +196,36 @@ collect:
 .have:
     mov rax, r14
     sub rax, r12
-    cmp rax, LTOK
+    cmp rax, [ltok]
     jb .skip
-    ; full block: tokens [0, LTOK) of the doc, the second half masked
+    ; full block: tokens [0, ltok) of the doc, past stok masked
     mov rdi, r13
-    imul rdi, LTOK * 2
+    imul rdi, [ltok]
+    add rdi, rdi
     add rdi, [full]
     add rdi, TF_SIZE
     lea rsi, [rbx+r12*2]
-    mov ecx, LTOK
+    mov rcx, [ltok]
     rep movsw
     mov rdi, r13
-    imul rdi, LTOK * 2
+    imul rdi, [ltok]
+    add rdi, rdi
     add rdi, [full]
     add rdi, TF_SIZE
-    xor ecx, ecx
+    mov rcx, [stok]
 .m:
-    cmp ecx, STOK
-    jb .nm
     or word [rdi+rcx*2], MASKBIT
-.nm:
-    inc ecx
-    cmp ecx, LTOK
+    inc rcx
+    cmp rcx, [ltok]
     jb .m
-    ; the windows: [STRIDE (k+1), STRIDE (k+1) + STOK), last STRIDE masked
+    ; the windows: [STRIDE (k+1), STRIDE (k+1) + stok), last STRIDE masked
     xor r8d, r8d                ; k
 .w:
     mov rax, r13
-    imul rax, NWIN
+    imul rax, [nwin]
     add rax, r8
-    imul rax, rax, STOK * 2
+    imul rax, [stok]
+    add rax, rax
     add rax, [trunc]
     add rax, TF_SIZE
     mov rdi, rax
@@ -195,7 +233,7 @@ collect:
     imul rax, rax, STRIDE
     add rax, r12
     lea rsi, [rbx+rax*2]
-    mov ecx, STOK
+    mov rcx, [stok]
     rep movsw
     sub rdi, STRIDE * 2
     xor ecx, ecx
@@ -205,7 +243,7 @@ collect:
     cmp ecx, STRIDE
     jb .wm
     inc r8d
-    cmp r8d, NWIN
+    cmp r8, [nwin]
     jb .w
     inc r13
 .skip:
