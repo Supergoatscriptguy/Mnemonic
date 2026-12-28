@@ -136,7 +136,7 @@ const threads = e.set_threads(want)
   console.log(`        wasm ${(rows * T / secs).toFixed(1)} tok/s on ${threads} threads, bin\\chat ${m ? m[3] : '?'} tok/s`)
 }
 
-// greedy reply, same as bin\chat temp=0
+// greedy reply, same as bin\chat temp=0 (without its repetition penalty, the wasm has none)
 {
   const q = arg('q', 'Hi! Who are you?')
   const max = +arg('max', 60)
@@ -151,7 +151,7 @@ const threads = e.set_threads(want)
     e.eng_step(t, 1)
   }
   const reply = new TextDecoder().decode(new Uint8Array(parts))
-  const out = execFileSync(path('bin/chat.exe'), [`model=${model}`, 'temp=0', `max=${max}`], { cwd: root, input: q + '\n' }).toString()
+  const out = execFileSync(path('bin/chat.exe'), [`model=${model}`, 'temp=0', 'rep=1', `max=${max}`], { cwd: root, input: q + '\n' }).toString()
   const m = out.match(/\x1b\[0m {2}(.*?)\r\n\x1b\[90m/s)
   const said = m && m[1].replace(/\r\n/g, '\n')
   check(said === reply, `greedy "${q}" -> "${reply}"` + (m && said !== reply ? `, bin\\chat: "${said}"` : ''))

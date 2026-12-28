@@ -23,9 +23,10 @@ eng      resb EN_SIZE
 cur_l    resq 1                 ; for the attention callback
 cur_t    resq 1
 scale    resd 1                 ; 1/sqrt(hd)
-global samp_temp, samp_topp
+global samp_temp, samp_topp, samp_rep
 samp_temp resq 1                ; f64
 samp_topp resq 1                ; f64
+samp_rep  resq 1                ; f64, repetition penalty, 1 = none
 topv     resd 64
 topi     resd 64
 
@@ -849,6 +850,43 @@ lmax:
     vmaxps xmm7, xmm7, xmm8
     vshufps xmm8, xmm7, xmm7, 1
     vmaxss xmm7, xmm7, xmm8
+    ret
+
+; rcx = u16 tokens, rdx = how many. llama.cpp's repetition penalty: every token in
+; the list counts once however often it's there, a positive logit is divided by
+; samp_rep and a negative one multiplied. goes on the logits before samp_pick
+global samp_penalize
+samp_penalize:
+    vcvtsd2ss xmm1, xmm1, [samp_rep]
+    vxorps xmm2, xmm2, xmm2
+    mov r8, [eng+EN_LOGITS]
+    xor r9d, r9d
+.t:
+    cmp r9, rdx
+    jae .done
+    movzx eax, word [rcx+r9*2]
+    xor r10d, r10d
+.seen:
+    cmp r10, r9
+    jae .new
+    cmp [rcx+r10*2], ax
+    je .next
+    inc r10
+    jmp .seen
+.new:
+    vmovss xmm0, [r8+rax*4]
+    vcomiss xmm0, xmm2
+    ja .pos
+    vmulss xmm0, xmm0, xmm1
+    jmp .put
+.pos:
+    vdivss xmm0, xmm0, xmm1
+.put:
+    vmovss [r8+rax*4], xmm0
+.next:
+    inc r9
+    jmp .t
+.done:
     ret
 
 ; rcx = rng. eax = the next token from the logits: temperature samp_temp (0 = the

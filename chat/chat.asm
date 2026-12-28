@@ -1,9 +1,12 @@
 ; chat: talk to the model, on the cpu.
 ;   bin\chat                         models\mnemonic-755m-q8.mnm
 ;   bin\chat model=models\mnemonic-300m-q8.mnm temp=0.8 top_p=0.9     (the 300M)
+;   bin\chat max=700 rep=1.05        longest reply, repetition penalty (1 = off)
 ;   bin\chat eval=datasets\chat\val2048.tok rows=4     loss and speed on a .tok file
-; the conversation lives in the kv cache, so a turn only runs its new tokens.
-; /reset starts over, /quit (or ctrl+z) leaves, ctrl+c stops a reply
+; the conversation lives in the kv cache, so a turn only runs its new tokens. when
+; it's full the oldest exchanges go, and the ones that stay are run again.
+; /reset starts over, /quit (or ctrl+z) leaves, ctrl+c stops a reply (before its first
+; word it takes your message back)
 ; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -14,6 +17,8 @@ bits 64
 extern ExitProcess, GetActiveProcessorCount
 
 MAXLINE equ 16384
+RESERVE equ 512                 ; room kept for a reply. 95% of the training ones are shorter
+PENWIN  equ 64                  ; rep= looks this far back in the reply, a power of 2
 
 section .rdata
 k_model  db "model", 0
@@ -21,6 +26,7 @@ k_tok    db "tok", 0
 k_temp   db "temp", 0
 k_topp   db "top_p", 0
 k_max    db "max", 0
+k_rep    db "rep", 0
 k_thr    db "threads", 0
 k_seed   db "seed", 0
 k_eval   db "eval", 0
@@ -35,8 +41,10 @@ e_block  db "that file is packed in blocks of a different length than this model
 align 8
 c_temp   dq 0.7
 c_topp   dq 0.9
+c_rep    dq 1.05                ; long chats loop a lot without it
 c_mb     dq 9.5367431640625e-07
 c_m      dq 1e-6
+c_one    dq 1.0
 
 section .bss
 alignb 8
@@ -47,6 +55,9 @@ line     resb MAXLINE
 toks     resw MAXLINE
 pend     resb 64                ; bytes of a character that isn't complete yet
 npend    resq 1
+hist     resq 1                 ; -> the conversation's tokens, by position
+nhist    resq 1                 ; how many. the kv cache can be behind after a trim
+recent   resw PENWIN            ; the reply's latest tokens, a ring
 
 section .text
 
@@ -97,6 +108,10 @@ start:
     lea rcx, [e_hash]
     call fatal
 .hashok:
+    mov rcx, [eng+EN_T]
+    add rcx, rcx
+    call mem_alloc
+    mov [hist], rax
     call kern_pick
     lea rcx, [k_temp]
     movsd xmm1, [c_temp]
@@ -106,8 +121,17 @@ start:
     movsd xmm1, [c_topp]
     call cfg_float
     movsd [samp_topp], xmm0
+    lea rcx, [k_rep]
+    movsd xmm1, [c_rep]
+    call cfg_float
+    xorpd xmm1, xmm1
+    comisd xmm0, xmm1
+    ja .rep                     ; 0, negative or nan would wreck the logits: off
+    movsd xmm0, [c_one]
+.rep:
+    movsd [samp_rep], xmm0
     lea rcx, [k_max]
-    mov edx, 400
+    mov edx, 700
     call cfg_int
     mov [maxgen], rax
     call time_now
@@ -243,17 +267,35 @@ converse:
     mov word [rdi+r12*2], TOK_END
     mov word [rdi+r12*2+2], TOK_ASSIST
     add r12, 2                  ; tokens to feed
-    ; room for them and a reply? otherwise start over with just this turn
-    mov rax, [eng+EN_POS]
-    add rax, r12
-    add rax, [maxgen]
+    ; room for them and a reply? if not, the oldest exchanges go
+    mov rax, [maxgen]
+    mov ebx, RESERVE
+    cmp rax, rbx
+    cmovb rbx, rax
+    mov rax, [eng+EN_T]
+    shr rax, 2                  ; a small context can't spare 512
+    cmp rax, rbx
+    cmovb rbx, rax
+    inc rbx                     ; and its <|end|>
+    add rbx, r12
+    mov rax, [nhist]
+    cmp rax, 1
+    jbe .feed                   ; nothing to forget
+    add rax, rbx
     cmp rax, [eng+EN_T]
     jbe .feed
-    call fresh
-    say "  (out of context, starting over)", 13, 10
+    say "  (context full, dropping the oldest messages)", 13, 10
+    mov rcx, rbx
+    call trim
 .feed:
+    call catchup
+    test eax, eax
+    jnz .cancel
+    mov r13, [eng+EN_POS]       ; where this turn starts
     xor esi, esi
 .f:
+    cmp dword [stop_flag], 0
+    jne .undo
     cmp rsi, r12
     jae .gen
     lea rax, [toks]
@@ -263,9 +305,16 @@ converse:
     cmp rdx, r12
     sete al                     ; logits only for the last one
     mov edx, eax
-    call eng_step
+    call step
     inc rsi
     jmp .f
+.undo:
+    mov [eng+EN_POS], r13       ; the cache just gets written over
+    mov [nhist], r13
+.cancel:
+    mov dword [stop_flag], 0
+    say "  (stopped, that message is left out)", 13, 10
+    jmp .turn
 .gen:
     say 27, "[0m  "
     mov qword [npend], 0
@@ -273,6 +322,11 @@ converse:
     call time_now
     mov r14, rax
 .g:
+    lea rcx, [recent]
+    mov edx, PENWIN
+    cmp r13, rdx
+    cmovb rdx, r13
+    call samp_penalize
     lea rcx, [rng]
     call samp_pick
     mov ebx, eax
@@ -280,18 +334,22 @@ converse:
     jae .end                    ; <|end|>, or any other special: the reply is over
     mov ecx, ebx
     call show
+    mov rax, r13                ; only reply text gets in here, never a special
+    and eax, PENWIN - 1
+    lea rdx, [recent]
+    mov [rdx+rax*2], bx
     inc r13
     cmp r13, [maxgen]
     jae .last
     mov rax, [eng+EN_POS]
-    inc rax
+    add rax, 3
     cmp rax, [eng+EN_T]
-    jae .end
+    ja .stopped                 ; only room left for this one and <|end|>
     cmp dword [stop_flag], 0
     jne .stopped
     mov ecx, ebx
     mov edx, 1
-    call eng_step
+    call step
     jmp .g
 .stopped:
     mov dword [stop_flag], 0
@@ -304,7 +362,7 @@ converse:
     ja .end
     mov ecx, ebx
     xor edx, edx
-    call eng_step
+    call step
 .end:
     ; the turn ends with <|end|> in the cache either way
     mov rax, [eng+EN_POS]
@@ -312,7 +370,7 @@ converse:
     jae .stats
     mov ecx, TOK_END
     xor edx, edx
-    call eng_step
+    call step
 .stats:
     mov rcx, r14
     call time_since
@@ -343,8 +401,92 @@ fresh:
     call eng_reset
     mov ecx, TOK_BOS
     xor edx, edx
-    call eng_step
+    call step
     add rsp, 40
+    ret
+
+; ecx = token, edx = 1 for logits. eng_step on a new token, noted in hist
+step:
+    mov rax, [eng+EN_POS]
+    mov r8, [hist]
+    mov [r8+rax*2], cx
+    inc rax
+    mov [nhist], rax
+    jmp eng_step
+
+; runs whatever in hist the cache doesn't have yet (after a trim, all of it).
+; eax = 1 if ctrl+c got in the way, then the rest waits for the next message
+catchup:
+    sub rsp, 40
+.n:
+    xor eax, eax
+    mov rcx, [eng+EN_POS]
+    cmp rcx, [nhist]
+    jae .done
+    mov eax, 1
+    cmp dword [stop_flag], 0
+    jne .done
+    mov rax, [hist]
+    movzx ecx, word [rax+rcx*2]
+    xor edx, edx
+    call eng_step
+    jmp .n
+.done:
+    add rsp, 40
+    ret
+
+; rcx = how many tokens still have to fit. drops whole exchanges (each starts at its
+; <|user|>) from the front and moves the rest up behind <|bos|>, for catchup to run
+; again. what stays is at most half the context, so this isn't needed again on the very
+; next turn. the last exchange stays even if it's bigger, as long as there's room
+trim:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rsi, [hist]
+    mov rdi, [nhist]            ; where the old conversation ends
+    mov r8, [eng+EN_T]
+    sub r8, rcx
+    dec r8                      ; room next to <|bos|>, can be below 0
+    mov r9, [eng+EN_T]
+    shr r9, 1
+    cmp r9, r8
+    cmovg r9, r8                ; what we aim to keep at most
+    mov ebx, 1
+    xor r10d, r10d              ; the last exchange seen
+.find:
+    cmp rbx, rdi
+    jae .over
+    cmp word [rsi+rbx*2], TOK_USER
+    jne .next
+    mov r10, rbx
+    mov rax, rdi
+    sub rax, rbx
+    cmp rax, r9
+    jle .run                    ; from here on is small enough
+.next:
+    inc rbx
+    jmp .find
+.over:
+    mov rbx, rdi                ; keep nothing, unless the last one still fits
+    mov rax, rdi
+    sub rax, r10
+    cmp rax, r8
+    cmovle rbx, r10
+.run:
+    mov rcx, rdi
+    sub rcx, rbx                ; tokens kept
+    lea rax, [rcx+1]
+    mov [nhist], rax
+    lea rdi, [rsi+2]            ; hist[0] is <|bos|> already
+    lea rsi, [rsi+rbx*2]
+    rep movsw
+    call eng_reset
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; ecx = token. its bytes to the console as they come, but never half a utf-8

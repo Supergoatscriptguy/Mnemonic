@@ -4,7 +4,7 @@
 extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec
 extern kern_pick, kern_set, kern_name, mv_run, exp8
 extern eng_load, eng_reset, eng_step, eng_nll, eng, eng_mx
-extern samp_pick, samp_temp, samp_topp
+extern samp_pick, samp_penalize, samp_temp, samp_topp, samp_rep
 
 ; model file: this header, then the tensors, each starting on 64 bytes:
 ;   E [V][D]                                  (tied: input embedding and output)
