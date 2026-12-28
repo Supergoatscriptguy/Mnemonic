@@ -4,14 +4,14 @@ rem builds every test program and every tool, then runs the self-checking tests
 pushd "%~dp0"
 set BAD=0
 
-for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model infer) do (
+for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model muon infer) do (
     call .\build.bat test\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 rem the tools too, so nothing rots unnoticed
 for %%t in (pqinfo pqcat extract docsinfo download chatdocs) do (
     call .\build.bat data\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
-for %%t in (bpetrain tokenize tokshow) do (
+for %%t in (bpetrain tokenize tokshow cleanval longdoc mixtok) do (
     call .\build.bat tokenizer\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 for %%t in (gpuinfo gpubench) do (
@@ -20,6 +20,7 @@ for %%t in (gpuinfo gpubench) do (
 call .\build.bat train\train >nul || (echo build failed: train& set BAD=1)
 call .\build.bat train\chatpack >nul || (echo build failed: chatpack& set BAD=1)
 call .\build.bat train\profile >nul || (echo build failed: profile& set BAD=1)
+call .\build.bat train\bench >nul || (echo build failed: bench& set BAD=1)
 call .\build.bat test\resume >nul || (echo build failed: resume& set BAD=1)
 for %%t in (quantize chat gguf) do (
     call .\build.bat chat\%%t >nul || (echo build failed: %%t& set BAD=1)
@@ -53,6 +54,8 @@ echo == gradients
 bin\grad.exe || set BAD=1
 echo == fast kernels vs naive
 bin\model.exe || set BAD=1
+echo == muon
+bin\muon.exe || set BAD=1
 echo == stop and resume training
 bin\resume.exe || set BAD=1
 echo == cpu inference
