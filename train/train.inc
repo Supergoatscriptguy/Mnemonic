@@ -22,4 +22,5 @@ CK_ELAPSED equ 104              ; f64 seconds, over all sessions
 CK_VLOSS   equ 112              ; f64, latest val loss
 CK_RNG     equ 120              ; sampling rng, 32 bytes
 CK_TOTAL   equ 152              ; steps planned (just for the record)
+CK_MUON    equ 160              ; 1 = muon run: v only means something for E and the norms
 CK_SIZE    equ 4096             ; the weights start on a page

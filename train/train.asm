@@ -66,6 +66,7 @@ k_ltok    db "long_tokens", 0
 e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs", 0
 e_vctx    db "val_ctx has to be a multiple of 64, no more than ctx, and divide micro x ctx", 0
 e_sched   db "this run was planned for a different number of steps (did tokens or batch change?). reschedule=1 goes on anyway", 0
+e_muonck  db "this run's checkpoints were written with muon=1, carry on with muon=1", 0
 d_data    db "datasets\fineweb\shard_*.tok", 0
 d_val     db "datasets\fineweb\shard_01822.tok", 0
 d_tok     db "datasets\tokenizer.bin", 0
@@ -79,6 +80,7 @@ s_step    db "\step_", 0
 s_ckext   db ".ckpt", 0
 s_stepall db "\step_*.ckpt", 0
 s_tmp     db "\tmp.ckpt", 0
+s_before  db "\before_long.ckpt", 0
 s_logs    db "logs", 0
 s_logdir  db "logs\", 0
 s_logext  db ".log", 0
@@ -101,6 +103,7 @@ c_nan     dq 0x7ff8000000000000
 c_1e12    dq 1e12
 c_60      dq 60.0
 c_3600    dq 3600.0
+c_300     dq 300.0
 c_zerof   dq 0.0
 ; eval=1's position buckets
 edges     dq 0, 32, 128, 512, 1024, 2048, 4096, 8192, 1 << 30
@@ -149,6 +152,7 @@ ltok      resq 1
 lstep     resq 1                ; first step of that phase
 inlong    resd 1
 switch    resd 1                ; stopping to change ctx
+atswitch  resd 1                ; this is the last step of the short ctx
 free0     resq 1                ; gpu memory free before we allocated
 local     resb 16               ; SYSTEMTIME
 ; derived
@@ -182,6 +186,7 @@ cfgpath   resb 512
 ckpat     resb 512
 ckpath    resb 512
 cktmp     resb 512
+keeppath  resb 512
 logpath   resb 512
 msg       resb 16384            ; plain's copy goes in the top half
 topv      resq MAXK
@@ -684,6 +689,14 @@ resume:
     lea rcx, [msg]
     lea rdx, [hdr]
     call ck_load
+    ; adam would read v = 0 for every matrix muon had, and wreck the weights
+    cmp qword [hdr+CK_MUON], 0
+    je .mok
+    cmp dword [mdl_muon], 0
+    jne .mok
+    lea rcx, [e_muonck]
+    call fatal
+.mok:
     mov rax, [hdr+CK_STEP]
     mov [step], rax
     mov [stats+PS_STEP], rax
@@ -1001,8 +1014,23 @@ trainloop:
     jb .nphase
     cmp rax, [total]
     jae .nphase
-    mov dword [switch], 1
+    mov dword [atswitch], 1
+    ; save and start again at the new ctx right away, unless this session is ending
+    ; anyway. a restart just past until= would run another 24 hours
+    test r13d, 4
+    jnz .nphase
     or r13d, 6
+    movsd xmm0, [limit]
+    xorpd xmm1, xmm1
+    comisd xmm0, xmm1
+    jbe .swap
+    mov rcx, [start_t]
+    call time_since
+    addsd xmm0, [c_300]         ; 5 minutes or less left: the next session can do it
+    comisd xmm0, [limit]
+    jae .nphase
+.swap:
+    mov dword [switch], 1
 .nphase:
     test r13d, r13d
     jz .fill
@@ -1017,6 +1045,9 @@ trainloop:
     test r13d, 2
     jz .ns
     call save
+    cmp dword [atswitch], 0
+    je .ns
+    call keep_short             ; pruning would drop it within the hour
 .ns:
     test r13d, 4
     jnz .stopped
@@ -1064,7 +1095,12 @@ trainloop:
     call file_close
     call con_restore
     mov ecx, 2
-    add ecx, [switch]           ; 3 = start again to change ctx
+    cmp dword [switch], 0
+    je .code
+    cmp dword [stop_flag], 0    ; ctrl+c while it was saving
+    jne .code
+    mov ecx, 5                  ; start again to change ctx (3 is the crash handler's)
+.code:
     call ExitProcess
 
 ; ecx = buffer. the next step's micro-batches from the loader, each sorted by
@@ -1930,6 +1966,8 @@ save:
     movdqu [hdr+CK_RNG+16], xmm0
     mov rax, [total]
     mov [hdr+CK_TOTAL], rax
+    mov eax, [mdl_muon]
+    mov [hdr+CK_MUON], rax
     ; checkpoints\run\step_00001234.ckpt
     lea rcx, [msg]
     lea rdx, [ckpath]
@@ -1981,4 +2019,25 @@ save:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; the checkpoint just saved (its path still in msg) -> <run>\before_long.ckpt, so
+; there's a way back if the long ctx part goes wrong
+keep_short:
+    sub rsp, 40
+    lea rcx, [keeppath]
+    lea rdx, [ckpath]
+    call fmt_str
+    mov rcx, rax
+    lea rdx, [s_before]
+    call fmt_str
+    mov byte [rax], 0
+    lea rcx, [msg]
+    lea rdx, [keeppath]
+    call file_copy
+    test eax, eax
+    jnz .ok
+    say "  couldn't copy the checkpoint to before_long.ckpt", 13, 10
+.ok:
+    add rsp, 40
     ret

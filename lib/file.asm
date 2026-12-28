@@ -5,7 +5,7 @@ bits 64
 
 extern CreateFileA, ReadFile, WriteFile, GetFileSizeEx, FlushFileBuffers, CloseHandle
 extern CreateFileMappingA, MapViewOfFile, UnmapViewOfFile
-extern MoveFileExA, DeleteFileA, GetFileAttributesA, CreateDirectoryA
+extern MoveFileExA, DeleteFileA, GetFileAttributesA, CreateDirectoryA, CopyFileA
 extern FindFirstFileA, FindNextFileA, FindClose
 
 GENERIC_READ  equ 0x80000000
@@ -247,6 +247,12 @@ global file_replace
 file_replace:
     mov r8d, 9                  ; MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
     jmp MoveFileExA
+
+; rcx = from, rdx = to (overwritten). eax = 0 if it failed
+global file_copy
+file_copy:
+    xor r8d, r8d
+    jmp CopyFileA
 
 global file_delete
 file_delete:

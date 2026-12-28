@@ -62,6 +62,7 @@ run_h    db "bin\train.exe tiny run=restest_h data=scratch\restest\*.tok long_ct
 pat_h    db "checkpoints\restest_h\*.ckpt", 0
 log_h    db "logs\restest_h.log", 0
 end_h    db "checkpoints\restest_h\step_00000040.ckpt", 0
+before_h db "checkpoints\restest_h\before_long.ckpt", 0
 align 8
 ; a round: straight run, stopped run, resumed run, their checkpoint patterns and
 ; logs, the stopped run's checkpoint, and the two final ones
@@ -103,17 +104,23 @@ start:
     call phased
     jmp t_done
 
-; the same command twice: stops with 3 where the long phase starts, then finishes
+; the same command twice: stops with 5 where the long phase starts, then finishes
 phased:
     sub rsp, 40
     lea rcx, [pat_h]
     call wipe
     lea rcx, [log_h]
     call file_delete
+    lea rcx, [before_h]
+    call file_delete
     lea rcx, [run_h]
     call run
-    cmp eax, 3
-    check e, "first run stops where the phase starts and exits with 3"
+    cmp eax, 5
+    check e, "first run stops where the phase starts and exits with 5"
+    lea rcx, [before_h]
+    call file_exists
+    test eax, eax
+    check nz, "and keeps a copy of where the short ctx ended"
     lea rcx, [run_h]
     call run
     test eax, eax

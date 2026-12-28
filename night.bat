@@ -8,6 +8,6 @@ set UNTIL=0800
 if not "%~1"=="" set UNTIL=%~1
 :go
 bin\train long until=%UNTIL%
-rem 3 = the 4096 part starts, run it again
-if %errorlevel%==3 goto go
+rem 5 = the 4096 part starts, run it again
+if %errorlevel%==5 goto go
 pause
