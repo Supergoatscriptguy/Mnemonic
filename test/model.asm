@@ -843,8 +843,8 @@ t_attn:
     ka 4, XH
     ka 5, XKV
     kf 6, c_ascale
-    mov ecx, XT / 64
-    mov edx, XH
+    mov ecx, XH
+    mov edx, XT / 64
     mov r8d, XB
     mov r9d, 128
     call agrid
@@ -940,14 +940,14 @@ t_attn:
     ka 6, XH
     ka 7, XKV
     kf 8, c_ascale
-    mov ecx, XT / 64
-    mov edx, XH
+    mov ecx, XH
+    mov edx, XT / 64
     mov r8d, XB
     mov r9d, 128
     call agrid
     kfn f_fdkv
-    mov ecx, XT / 64
-    mov edx, XKV
+    mov ecx, XKV
+    mov edx, XT / 64
     mov r8d, XB
     mov r9d, 128
     call agrid

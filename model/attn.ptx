@@ -499,7 +499,7 @@ done:
 //  - the accumulator layout of two neighbouring 8-key tiles is exactly the A
 //    fragment layout for 16 keys, so P goes from S to the PV mma without leaving
 //    the registers. V is the B operand stored [key][hd], so ldmatrix.trans
-// grid (T/64, H, B), block 128. the last query blocks have the most keys, they go first
+// grid (H, T/64, B), block 128. the last query blocks have the most keys, they go first
 .visible .entry flash_fwd(
     .param .u64 pqkv,
     .param .u64 py,
@@ -530,11 +530,11 @@ done:
     and.b32         %r6, %r4, 31;               // lane
     shr.u32         %r7, %r6, 2;                // g
     and.b32         %r8, %r6, 3;                // t
-    mov.u32         %r9, %nctaid.x;
-    mov.u32         %r10, %ctaid.x;
+    mov.u32         %r9, %nctaid.y;
+    mov.u32         %r10, %ctaid.y;
     sub.u32         %r9, %r9, %r10;
     sub.u32         %r9, %r9, 1;                // query block, heaviest first
-    mov.u32         %r11, %ctaid.y;             // h
+    mov.u32         %r11, %ctaid.x;             // h
     mov.u32         %r12, %ctaid.z;             // b
     div.u32         %r13, %r2, %r3;
     div.u32         %r13, %r11, %r13;           // kv head
@@ -1068,7 +1068,7 @@ done:
 // 16 keys: S = Q K^T and dP = dO V^T (mma), P = 2^(S log2e/sqrt(hd) - lse log2e),
 // dS = P (dP - D), dQ += dS K (K as B transposed: ldmatrix.trans).
 // dq goes into the q part of dqkv, times 1/sqrt(hd).
-// grid (T/64, H, B), block 128
+// grid (H, T/64, B), block 128
 .visible .entry flash_dq(
     .param .u64 pqkv,
     .param .u64 pdy,
@@ -1104,11 +1104,11 @@ done:
     and.b32         %r6, %r4, 31;
     shr.u32         %r7, %r6, 2;                // g
     and.b32         %r8, %r6, 3;                // t
-    mov.u32         %r9, %nctaid.x;
-    mov.u32         %r10, %ctaid.x;
+    mov.u32         %r9, %nctaid.y;
+    mov.u32         %r10, %ctaid.y;
     sub.u32         %r9, %r9, %r10;
     sub.u32         %r9, %r9, 1;                // query block, heaviest first
-    mov.u32         %r11, %ctaid.y;             // h
+    mov.u32         %r11, %ctaid.x;             // h
     mov.u32         %r12, %ctaid.z;             // b
     div.u32         %r13, %r2, %r3;
     div.u32         %r13, %r11, %r13;           // kv head
@@ -1430,7 +1430,7 @@ nomask:
 //   S^T = K Q^T, P^T = 2^(S^T c - lse), dV += P^T dO
 //   dP^T = V dO^T, dS^T = P^T (dP^T - D), dK += dS^T Q
 // dk (times 1/sqrt(hd)) and dv go into the k and v parts of dqkv.
-// grid (T/64, KVH, B), block 128. block 0 has the most work and goes first anyway
+// grid (KVH, T/64, B), block 128. key block 0 has the most work, every head's goes first
 .visible .entry flash_dkv(
     .param .u64 pqkv,
     .param .u64 pdy,
@@ -1467,8 +1467,8 @@ nomask:
     and.b32         %r6, %r4, 31;
     shr.u32         %r7, %r6, 2;                // g
     and.b32         %r8, %r6, 3;                // t
-    mov.u32         %r9, %ctaid.x;              // key block
-    mov.u32         %r11, %ctaid.y;             // kv head
+    mov.u32         %r9, %ctaid.y;              // key block
+    mov.u32         %r11, %ctaid.x;             // kv head
     mov.u32         %r12, %ctaid.z;             // b
     div.u32         %r13, %r2, %r3;             // group size
     shl.b32         %r14, %r2, 6;               // QD

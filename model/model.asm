@@ -1655,12 +1655,13 @@ att_args:
     imul rcx, [cur_t]
 %endmacro
 
-; grid for the flash kernels: (T/64, heads, B), blocks of 128. ecx = heads
+; grid for the flash kernels: (heads, T/64, B), blocks of 128. ecx = heads. heads
+; go fastest so every head's heaviest blocks are issued before any of the light ones
 flashgrid:
+    mov [kl+KL_GX], ecx
     mov eax, [cur_t]
     shr eax, 6
-    mov [kl+KL_GX], eax
-    mov [kl+KL_GY], ecx
+    mov [kl+KL_GY], eax
     mov eax, [cur_b]
     mov [kl+KL_GZ], eax
     mov dword [kl+KL_BX], 128
