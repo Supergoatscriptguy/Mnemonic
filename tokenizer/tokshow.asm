@@ -1,9 +1,10 @@
 ; tokshow "some text"        shows how the tokenizer splits it
 ; tokshow file.docs N         doc N of a .docs file (conversation N for chat files)
+; tokshow file.tok N          the Nth <|bos|> and what follows, padding not counted
 ; [tok=datasets\tokenizer.bin] [dig3=1 splits numbers in 3s, like llama.cpp]
 ; on a console every token gets its own background color, specials are yellow and
 ; the tokens a chat model is trained to produce are shaded green. redirected, the
-; tokens are just separated with |
+; tokens are just separated with |, or + in front of a training target
 ; uses: tokenizer\pretok tokenizer\tok tokenizer\render
 default rel
 bits 64
@@ -17,9 +18,12 @@ section .rdata
 k_tok    db "tok", 0
 k_dig3   db "dig3", 0
 d_tok    db "datasets\tokenizer.bin", 0
-usage    db 'usage: tokshow "text" | tokshow file.docs N  [tok=...]', 13, 10, 0
+usage    db 'usage: tokshow "text" | tokshow file.docs N | tokshow file.tok N  [tok=...]', 13, 10, 0
 e_tok    db "can't load the tokenizer (train one with bpetrain)", 0
 e_docs   db "can't open that .docs file", 0
+e_tokf   db "can't open that .tok file", 0
+e_other  db "that .tok was made with a different tokenizer", 0
+e_past   db "the file has fewer than that", 0
 empty    db 0
 ; background colors (256 color codes, as text), plain and for targets
 pal      db "24 ", "58 ", "53 ", "23 ", "94 ", "60 "
@@ -99,6 +103,8 @@ start:
     call print_z_len
     cmp rax, 5
     jb .text
+    cmp dword [rsi+rax-4], '.tok'
+    je .tokfile
     cmp dword [rsi+rax-4], 'docs'
     jne .text
     cmp byte [isf+2], 0
@@ -146,6 +152,94 @@ start:
     mov rdx, [rax+rdx*8]
     sub rdx, [rax+rcx*8]
     mov [nbytes], rdx
+    jmp .show
+.tokfile:
+    cmp byte [isf+2], 0
+    je .text
+    mov rcx, rsi
+    call file_map
+    test rax, rax
+    jnz .tmapped
+    lea rcx, [e_tokf]
+    call fatal
+.tmapped:
+    mov rbx, rax
+    mov rax, TF_MAGIC_V
+    cmp [rbx+TF_MAGIC], rax
+    je .tmagic
+    lea rcx, [e_tokf]
+    call fatal
+.tmagic:
+    mov rax, [tok_hash]
+    cmp [rbx+TF_HASH], rax
+    je .thash
+    lea rcx, [e_other]
+    call fatal
+.thash:
+    mov rcx, [argv+16]
+    call parse_int
+    ; rsi walks to the Nth <|bos|> that isn't padding
+    lea rsi, [rbx+TF_SIZE]
+    mov rdi, [rbx+TF_NTOK]
+    lea rdi, [rsi+rdi*2]        ; end
+.find:
+    lea rdx, [rsi+2]
+    cmp rdx, rdi
+    jae .past
+    movzx ecx, word [rsi]
+    and ecx, MASKBIT - 1
+    cmp ecx, TOK_BOS
+    jne .on
+    movzx ecx, word [rsi+2]
+    and ecx, MASKBIT - 1
+    cmp ecx, TOK_BOS
+    je .on
+    dec rax
+    js .found
+.on:
+    mov rsi, rdx
+    jmp .find
+.past:
+    lea rcx, [e_past]
+    call fatal
+.found:
+    ; it runs to the next <|bos|>
+    mov r12, rsi
+.upto:
+    add r12, 2
+    cmp r12, rdi
+    jae .got
+    movzx ecx, word [r12]
+    and ecx, MASKBIT - 1
+    cmp ecx, TOK_BOS
+    jne .upto
+.got:
+    sub r12, rsi
+    shr r12, 1
+    mov [ntok], r12
+    lea rcx, [r12*2]
+    call mem_alloc
+    mov [toks], rax
+    mov rdi, rax
+    mov rcx, r12
+    rep movsw
+    ; bytes of text, specials not counted
+    xor esi, esi
+    xor edi, edi
+.size:
+    cmp rsi, [ntok]
+    jae .sized
+    mov rax, [toks]
+    movzx ecx, word [rax+rsi*2]
+    and ecx, MASKBIT - 1
+    inc rsi
+    cmp ecx, SPECIAL0
+    jae .size
+    call tok_bytes
+    add rdi, rdx
+    jmp .size
+.sized:
+    mov [nbytes], rdi
     jmp .show
 .text:
     mov rcx, rsi
@@ -255,7 +349,12 @@ put_token:
     jne .color
     cmp r12, 0
     je .plainspec
-    mov byte [rdi], '|'
+    mov al, '|'
+    test r13d, MASKBIT
+    jz .sep
+    mov al, '+'
+.sep:
+    mov [rdi], al
     inc rdi
 .plainspec:
     jmp .bytes
