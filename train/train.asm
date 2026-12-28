@@ -59,6 +59,8 @@ k_resched db "reschedule", 0
 k_hours   db "hours", 0
 k_until   db "until", 0
 k_vramchk db "vram_check", 0
+k_vrows   db "val_rows", 0
+e_vrows   db "val_rows has to fill whole micro-batches", 0
 k_lctx    db "long_ctx", 0
 k_ltok    db "long_tokens", 0
 e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs", 0
@@ -135,6 +137,7 @@ topk      resq 1
 evalm     resq 1                ; eval=1: validate the loaded weights and exit
 vctx      resq 1                ; val row length, ctx unless val_ctx is set
 vrows     resq 1                ; val rows per micro-batch
+valrows   resq 1
 newctx    resq 1
 resched   resq 1
 hours     resq 1                ; f64, stop (and save) after this long, 0 = run to the end
@@ -492,6 +495,18 @@ settings:
     test rdx, rdx
     jnz .badv
     mov [vrows], rax
+    ; val_rows=N: N rows of val_ctx, whatever the micro-batch holds (so a long ctx
+    ; phase scores the same rows)
+    cfgi valrows, k_vrows, 0
+    mov rax, [valrows]
+    test rax, rax
+    jz .vr
+    xor edx, edx
+    div qword [vrows]
+    test rdx, rdx
+    jnz .badr
+    mov [valb], rax
+.vr:
     ; micro-batch layout: tokens, then pos/utok/ust from model_sort
     mov rax, [mdl+MD_T]
     inc rax
@@ -511,6 +526,9 @@ settings:
     ret
 .badv:
     lea rcx, [e_vctx]
+    call fatal
+.badr:
+    lea rcx, [e_vrows]
     call fatal
 
 buffers:
