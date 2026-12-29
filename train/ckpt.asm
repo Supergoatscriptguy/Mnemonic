@@ -23,6 +23,7 @@ section .rdata
 e_write db "couldn't write the checkpoint (disk full?)", 0
 e_read  db "couldn't read the checkpoint", 0
 e_shape db "that checkpoint is for a different model shape", 0
+e_snap  db "save_bg=1 keeps a second copy of the weights and adam's state in memory and there isn't room. free some, or leave save_bg off", 0
 
 section .bss
 alignb 8
@@ -259,6 +260,38 @@ finite:
     xor eax, eax
     ret
 
+; the writer's copies, taken before the first step: a shortage of memory shouldn't
+; turn up at the first save, hours in
+global ck_reserve
+ck_reserve:
+    sub rsp, 40
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_try
+    test rax, rax
+    jz .no
+    mov [snap_p], rax
+    call mbytes
+    call mem_try
+    test rax, rax
+    jz .no
+    mov [snap_m], rax
+    call vbytes
+    call mem_try
+    test rax, rax
+    jz .no
+    mov [snap_v], rax
+    mov ecx, CHUNKN * 4
+    call mem_try
+    test rax, rax
+    jz .no
+    mov [chunk], rax
+    add rsp, 40
+    ret
+.no:
+    lea rcx, [e_snap]
+    call fatal
+
 ; rcx = header, rdx = path, r8 = temp path, r9 = pattern to prune, 5th = keep
 ; (0 = all). snapshots the weights and adam's state and starts the writer. the
 ; one before has to be finished (ck_wait)
@@ -290,22 +323,6 @@ ck_start:
     mov [bg_keep], rax
     call time_now
     mov [bg_t0], rax
-    cmp qword [snap_p], 0
-    jne .have
-    mov rcx, [mdl+MD_NP]
-    shl rcx, 2
-    call mem_alloc
-    mov [snap_p], rax
-    call mbytes
-    call mem_alloc
-    mov [snap_m], rax
-    call vbytes
-    call mem_alloc
-    mov [snap_v], rax
-    mov ecx, CHUNKN * 4
-    call mem_alloc
-    mov [chunk], rax
-.have:
     mov rcx, [snap_p]
     mov rdx, [d_params]
     mov r8, [mdl+MD_NP]

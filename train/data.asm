@@ -10,7 +10,7 @@ bits 64
 %include "tokenizer/tok.inc"
 %include "train/train.inc"
 
-extern PrefetchVirtualMemory
+extern PrefetchVirtualMemory, GetFileInformationByHandle
 
 MAXF   equ 4096
 PCHUNK equ 8 << 20              ; prefetch 8M tokens (16 MB) at a time
@@ -41,6 +41,8 @@ mapped    resq 1                ; which one
 ntok      resq 1
 pref      resq 1                ; prefetched up to here (tokens)
 range     resq 2                ; for PrefetchVirtualMemory
+vinfo     resb 64               ; BY_HANDLE_FILE_INFORMATION of the file left out
+finfo     resb 64               ; and of the one being looked at
 
 section .text
 
@@ -50,42 +52,57 @@ ld_init:
     push rbx
     push rsi
     push rdi
+    push r12
+    push r13
     sub rsp, 32
     mov rsi, rcx
     mov rdi, rdx
+    test rdx, rdx
+    jz .find
+    mov rcx, rdx
+    lea rdx, [vinfo]
+    call file_id
+    test eax, eax
+    jnz .find
+    xor edi, edi                ; no such file, nothing to leave out (ld_val will say)
+.find:
     mov ecx, MAXF * 300
     call mem_alloc
     mov rcx, rsi
     mov rdx, rax
     mov r8d, MAXF * 300
     call file_find
-    ; keep the pointers, minus the excluded one
+    ; keep the pointers, minus the excluded one. by the file itself, not its
+    ; spelling: case, slashes, relative or absolute all name the same one
     xor ebx, ebx
-    xor ecx, ecx
-    mov r8, rdx
+    xor r13d, r13d
+    mov r12, rdx
+    mov rsi, rax
 .f:
-    cmp rcx, rax
+    cmp r13, rsi
     jae .fd
-    mov r9, [r8+rcx*8]
     test rdi, rdi
     jz .keep
-    xor r10d, r10d
-.cmp:
-    mov r11b, [r9+r10]
-    cmp r11b, [rdi+r10]
+    mov rcx, [r12+r13*8]
+    lea rdx, [finfo]
+    call file_id
+    test eax, eax
+    jz .keep
+    mov eax, [finfo+28]         ; volume serial
+    cmp eax, [vinfo+28]
     jne .keep
-    test r11b, r11b
-    jz .skip                    ; same path
-    inc r10
-    jmp .cmp
+    mov rax, [finfo+44]         ; file index
+    cmp rax, [vinfo+44]
+    je .skip
 .keep:
     cmp rbx, MAXF
     jae .skip
+    mov rax, [r12+r13*8]
     lea r10, [names]
-    mov [r10+rbx*8], r9
+    mov [r10+rbx*8], rax
     inc rbx
 .skip:
-    inc rcx
+    inc r13
     jmp .f
 .fd:
     mov [ld_nfiles], rbx
@@ -109,7 +126,36 @@ ld_init:
     xor ecx, ecx
     call use
     add rsp, 32
+    pop r13
+    pop r12
     pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = path, rdx = 52 bytes for what windows knows about it. eax = 0 if it can't
+; be opened
+file_id:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rsi, rdx
+    call file_open
+    cmp rax, -1
+    je .no
+    mov rbx, rax
+    mov rcx, rax
+    mov rdx, rsi
+    call GetFileInformationByHandle
+    mov esi, eax
+    mov rcx, rbx
+    call file_close
+    mov eax, esi
+    jmp .out
+.no:
+    xor eax, eax
+.out:
+    add rsp, 40
     pop rsi
     pop rbx
     ret

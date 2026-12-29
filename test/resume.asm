@@ -14,7 +14,10 @@
 ; itself, a misspelled setting and a cfg line without '='.
 ; and save_bg=1's files have to be the foreground writer's, and a stop while one is
 ; still being written has to resume. "resume save_bg=1" (or any one key=value)
-; puts that on every run above too
+; puts that on every run above too.
+; then what the trainer refuses (settings that can't work, a val file that's also
+; training data however it's spelled, another tokenizer, muon on adam's state),
+; and a micro-batch without a single chat target, which has to change nothing
 default rel
 bits 64
 %include "lib.inc"
@@ -23,6 +26,7 @@ bits 64
 %include "test/check.inc"
 
 extern CreateProcessA, WaitForSingleObject, GetExitCodeProcess, TerminateProcess, CloseHandle
+extern GetCurrentDirectoryA
 
 section .rdata
 run_a    db "bin\train.exe tiny run=restest_a data=scratch\restest\*.tok", 0
@@ -143,6 +147,77 @@ noeq_cfg db "scratch\restest\noeq.cfg", 0
 noeq_add db 13, 10, "stop_at = 1", 13, 10, "fp8 1", 13, 10
 NOEQLEN  equ $ - noeq_add
 run_l    db "bin\train.exe ..\scratch\restest\noeq run=restest_k", 0
+m_stepa  db "before_long.ckpt is step 20, ctx 128", 0
+m_stepb  db "the final one is step 40, ctx 256", 0
+m_hash   db "the checkpoint names the data's tokenizer (offset 168)", 0
+m_logval db "a validation step's log line has that step's val loss", 0
+s_at20   db "step=20 ", 0
+s_val    db " val=", 0
+s_notgt  db "not one target token", 0
+
+; settings that are refused (1), and their neighbors that run (stop_at=1: 2)
+%define J "bin\train.exe tiny run=restest_j data=scratch\restest\*.tok "
+%define V "bin\train.exe tiny run=restest_j stop_at=1 data=scratch\restest\part_2.tok "
+r_batch  db J, "long_ctx=256 long_tokens=20480 batch=1536", 0
+r_short  db J, "long_ctx=256 long_tokens=20480 tokens=10240", 0
+r_b2     db J, "adam16=1 beta2=0.999 stop_at=1", 0
+r_b2b    db J, "adam16=1 beta2=0.997 stop_at=1", 0
+r_b2ok   db J, "adam16=1 beta2=0.996 stop_at=1", 0
+r_b2f32  db J, "beta2=0.999 stop_at=1", 0
+r_val1   db V, "val=SCRATCH\RESTEST\Part_2.TOK", 0
+r_val2   db V, "val=scratch/restest/part_2.tok", 0
+r_val3   db V, "val=.\scratch\..\scratch\restest\part_2.tok", 0
+r_valok  db V, "val=scratch\restest\part_1.tok", 0
+absa     db V, 'val="', 0
+absb     db '\scratch\restest\part_2.tok"', 0
+m_batch  db "long_ctx with a batch that isn't a multiple of micro x long_ctx", 0
+m_short  db "tokens below long_tokens", 0
+m_b2     db "adam16=1 beta2=0.999 is refused", 0
+m_b2b    db "so is 0.997", 0
+m_b2ok   db "0.996 runs", 0
+m_b2f32  db "and 0.999 without adam16", 0
+m_val1   db "the val file in another letter case is still left out", 0
+m_val2   db "with forward slashes", 0
+m_val3   db "by a path through ..", 0
+m_valabs db "by its absolute path", 0
+m_valok  db "another file as val stays apart", 0
+align 8
+refusals dq r_batch, 1, m_batch, r_short, 1, m_short, r_b2, 1, m_b2, r_b2b, 1, m_b2b
+         dq r_b2ok, 2, m_b2ok, r_b2f32, 2, m_b2f32, r_val1, 1, m_val1, r_val2, 1, m_val2
+         dq r_val3, 1, m_val3, r_valok, 2, m_valok, 0
+pat_j    db "checkpoints\restest_j\*.ckpt", 0
+; resumes of the good checkpoint (step 5) with something off about it
+run_pm   db "bin\train.exe tiny run=restest_p data=scratch\restest\*.tok stop_at=6 muon=1", 0
+run_po   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6", 0
+run_pf   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6 forcetok=1", 0
+run_pi   db "bin\train.exe tiny run=restest_o data=scratch\restest\*.tok stop_at=1 init=scratch\restest\bad.ckpt", 0
+pat_o    db "checkpoints\restest_o\*.ckpt", 0
+other    db "scratch\restest\other.alt", 0
+m_muon   db "muon=1 on a checkpoint written without it is refused", 0
+m_tok1   db "a checkpoint naming another tokenizer is refused", 0
+m_tok2   db "also as init=", 0
+m_tok3   db "data from another tokenizer than the checkpoint's is refused, forcetok=1 or not", 0
+m_tok4   db "one that names none is taken for datasets\tokenizer.bin's data", 0
+m_tok5   db "and refused for any other", 0
+m_tok6   db "unless forcetok=1", 0
+; a chat file whose first 512 targets are all of its targets: with batch=1024 the
+; step's second micro-batch has none, with batch=512 there's only the first
+half     db "scratch\restest\half.chat", 0
+%define Y "bin\train.exe tiny data=scratch\restest\half.chat stop_at=1 "
+y_a      db Y, "run=restest_y1", 0
+y_b      db Y, "run=restest_y2 batch=512", 0
+y_c      db Y, "run=restest_y1 head_targets=1", 0
+y_d      db Y, "run=restest_y2 batch=512 head_targets=1", 0
+y_e      db Y, "run=restest_y1 head_targets=1 fp8=1 adam16=1 fp8_logits=1", 0
+y_f      db Y, "run=restest_y2 batch=512 head_targets=1 fp8=1 adam16=1 fp8_logits=1", 0
+pat_y1   db "checkpoints\restest_y1\*.ckpt", 0
+pat_y2   db "checkpoints\restest_y2\*.ckpt", 0
+end_y1   db "checkpoints\restest_y1\step_00000001.ckpt", 0
+end_y2   db "checkpoints\restest_y2\step_00000001.ckpt", 0
+m_empty  db "a micro-batch with no target changes nothing: same weights, m and v as without it", 0
+align 8
+empties  dq y_a, y_b, y_c, y_d, y_e, y_f, 0
+
 align 16
 c_abs    dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 c_five   dd 5.0
@@ -175,7 +250,9 @@ section .bss
 alignb 8
 si_      resb 104               ; STARTUPINFOA
 pi_      resb 24                ; PROCESS_INFORMATION
-cmd      resb 256
+cmd      resb 512
+acmd     resb 512
+hashat   resq 1
 code     resd 1
 extra    resq 1                 ; the key=value from our own command line
 fa       resq 1
@@ -211,6 +288,7 @@ start:
     say "fp8=1 adam16=1 fp8_logits=1", 13, 10
     lea rcx, [set_low]
     call round
+    call written
     lea rcx, [pat_y]
     call wipe
     lea rcx, [log_y]
@@ -239,6 +317,12 @@ start:
     call no_equals
     say "save_bg=1", 13, 10
     call background
+    say "refused at the start", 13, 10
+    call settings
+    say "resumes that are refused", 13, 10
+    call mismatched
+    say "a micro-batch without targets", 13, 10
+    call emptied
     jmp t_done
 
 background:
@@ -319,6 +403,16 @@ phased:
     call file_exists
     test eax, eax
     check nz, "with its final checkpoint"
+    lea rcx, [before_h]
+    mov edx, 20
+    mov r8d, 128
+    lea r9, [m_stepa]
+    call stepctx
+    lea rcx, [end_h]
+    mov edx, 40
+    mov r8d, 256
+    lea r9, [m_stepb]
+    call stepctx
     add rsp, 40
     ret
 
@@ -636,11 +730,11 @@ loss_only:
     lea rcx, [run_q]
     call run
     cmp eax, 6
-    check e, "a nan loss with zero gradients stops too, exit code 6"
+    check e, "a whole step without a target stops the run, exit code 6"
     lea rcx, [log_q]
-    lea rdx, [s_nanmsg]
+    lea rdx, [s_notgt]
     call logged
-    check nz, "it was the report that caught it"
+    check nz, "and the log says there was no target"
     lea rcx, [log_q]
     lea rdx, [s_saved]
     call logged
@@ -683,6 +777,302 @@ no_equals:
     test eax, eax
     check z, "before the run opens its log"
     add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = a checkpoint, edx = its step, r8d = its ctx, r9 = the check's name
+stepctx:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov ebx, edx
+    mov esi, r8d
+    mov rdi, r9
+    call file_read_all
+    xor ecx, ecx
+    test rax, rax
+    jz .t
+    cmp [rax+CK_STEP], rbx
+    jne .t
+    cmp [rax+CK_T], rsi
+    sete cl
+.t:
+    mov rdx, rdi
+    call t_ok
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; what the bf16 round's straight run left behind: the tokenizer's hash in its
+; checkpoint, and in its log the val loss of step 20 on step 20's own line
+written:
+    push rbx
+    sub rsp, 32
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, [rax+TF_HASH]
+    lea rcx, [end_a]
+    call file_read_all
+    xor ecx, ecx
+    test rbx, rbx
+    jz .h
+    cmp [rax+CK_TOKHASH], rbx
+    sete cl
+.h:
+    lea rdx, [m_hash]
+    call t_ok
+    lea rcx, [log_a]
+    call file_read_all
+    mov rcx, rax
+    lea r8, [s_at20]
+    call has
+    test eax, eax
+    jz .bad
+    add rcx, r10                ; the step 20 line onwards
+    sub rdx, r10
+    lea r8, [s_val]
+    call has
+    test eax, eax
+    jz .bad
+    cmp byte [rcx+r10+5], 'n'   ; val=nan: nothing validated yet when it was written
+    setne cl
+    movzx ecx, cl
+    jmp .v
+.bad:
+    xor ecx, ecx
+.v:
+    lea rdx, [m_logval]
+    call t_ok
+    add rsp, 32
+    pop rbx
+    ret
+
+settings:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rbx, [refusals]
+.r:
+    lea rcx, [pat_j]            ; each one starts fresh, no other guard gets a say
+    call wipe
+    cmp qword [rbx], 0
+    je .abs
+    mov rcx, [rbx]
+    call run
+    cmp rax, [rbx+8]
+    sete cl
+    movzx ecx, cl
+    mov rdx, [rbx+16]
+    call t_ok
+    add rbx, 24
+    jmp .r
+.abs:
+    lea rcx, [acmd]
+    lea rdx, [absa]
+    call fmt_str
+    mov rbx, rax
+    mov ecx, 256
+    mov rdx, rax
+    call GetCurrentDirectoryA
+    lea rcx, [rbx+rax]
+    lea rdx, [absb]
+    call fmt_str
+    mov byte [rax], 0
+    lea rcx, [acmd]
+    call run
+    cmp eax, 1
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_valabs]
+    call t_ok
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = what CK_TOKHASH says. a copy of the good checkpoint like that, as bad.ckpt
+; and as restest_p's only one
+headed:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rbx, rcx
+    lea rcx, [pat_p]
+    call wipe
+    lea rcx, [good_n]
+    call file_read_all
+    mov [rax+CK_TOKHASH], rbx
+    mov rsi, rax
+    mov [sza], rdx
+    lea rcx, [bad_p]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rsi
+    mov r8, [sza]
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rcx, [bad_p]
+    lea rdx, [end_p]
+    call file_copy
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = command, edx = its exit code, r8 = the check's name
+exits:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov ebx, edx
+    mov rsi, r8
+    call run
+    cmp eax, ebx
+    sete cl
+    movzx ecx, cl
+    mov rdx, rsi
+    call t_ok
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+%macro exits_with 3
+    lea rcx, [%1]
+    mov edx, %2
+    lea r8, [%3]
+    call exits
+%endmacro
+
+mismatched:
+    push rbx
+    push rsi
+    sub rsp, 40
+    ; part 0 again, as if another tokenizer had made it
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    mov rax, [rbx+TF_HASH]
+    mov [hashat], rax
+    xor qword [rbx+TF_HASH], 1
+    lea rcx, [other]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    call file_close
+
+    mov rcx, [hashat]
+    call headed
+    exits_with run_pm, 1, m_muon
+    call untouched
+    mov rcx, [hashat]
+    call headed
+    exits_with run_po, 1, m_tok3
+    mov rcx, [hashat]
+    call headed
+    exits_with run_pf, 1, m_tok3
+    mov rcx, [hashat]
+    xor rcx, 2
+    call headed
+    exits_with run_p, 1, m_tok1
+    lea rcx, [pat_o]
+    call wipe
+    exits_with run_pi, 1, m_tok2
+    xor ecx, ecx
+    call headed
+    exits_with run_po, 1, m_tok5
+    xor ecx, ecx
+    call headed
+    exits_with run_p, 2, m_tok4
+    xor ecx, ecx
+    call headed
+    exits_with run_pf, 2, m_tok6
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; pairs of one step runs, with and without the empty second micro-batch
+emptied:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    or qword [rbx+TF_FLAGS], 1
+    mov ecx, 1
+.m:
+    or word [rbx+rcx*2+TF_SIZE], 0x8000
+    inc ecx
+    cmp ecx, 512
+    jbe .m
+    lea rcx, [half]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rbx, [empties]
+.p:
+    cmp qword [rbx], 0
+    je .done
+    lea rcx, [pat_y1]
+    call wipe
+    lea rcx, [pat_y2]
+    call wipe
+    mov rcx, [rbx]
+    call run
+    cmp eax, 2
+    check e, "one step with an empty micro-batch"
+    mov rcx, [rbx+8]
+    call run
+    cmp eax, 2
+    check e, "one step without it"
+    ; the headers differ (tokens seen, data position), the arrays mustn't
+    lea rcx, [end_y1]
+    call file_read_all
+    mov rsi, rax
+    mov [sza], rdx
+    lea rcx, [end_y2]
+    call file_read_all
+    xor ecx, ecx
+    test rsi, rsi
+    jz .t
+    test rax, rax
+    jz .t
+    cmp rdx, [sza]
+    jne .t
+    lea rdi, [rax+CK_SIZE]
+    add rsi, CK_SIZE
+    lea rcx, [rdx-CK_SIZE]
+    repe cmpsb
+    sete cl
+    movzx ecx, cl
+.t:
+    lea rdx, [m_empty]
+    call t_ok
+    add rbx, 16
+    jmp .p
+.done:
+    add rsp, 32
+    pop rdi
     pop rsi
     pop rbx
     ret

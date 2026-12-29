@@ -18,6 +18,7 @@ bits 64
 %include "tokenizer/tok.inc"
 %include "train/train.inc"
 
+extern ck_reserve
 extern lrat, sched_cfg, sched_down, lr, minlr, warmup, total, linear
 
 extern ExitProcess, SetThreadExecutionState, GetLocalTime
@@ -70,6 +71,14 @@ k_vrows   db "val_rows", 0
 e_vrows   db "val_rows has to fill whole micro-batches", 0
 k_lctx    db "long_ctx", 0
 k_ltok    db "long_tokens", 0
+k_force   db "forcetok", 0
+e_lbatch  db "with long_ctx, batch has to be a multiple of micro x ctx and of micro x long_ctx, or the two phases count different steps", 0
+e_ltok    db "long_tokens is more than tokens: the switch to long_ctx would never happen", 0
+e_b2      db "adam16=1 needs beta2 <= 0.99609375 (1 - 2^-8): bf16 rounds a smaller step of v away and v can't come down", 0
+e_adamck  db "this run's checkpoints were written without muon=1, adam's m is no momentum buffer. leave muon off, or start a new run with init=", 0
+e_tokdiff db "that checkpoint was trained with a different tokenizer than this data", 0
+e_tokold  db "that checkpoint doesn't say which tokenizer it had (the old ones all had datasets\tokenizer.bin) and this data is from another one. forcetok=1 takes it anyway", 0
+s_notgt   db "  stopped: not one target token (chat data with nothing marked?) in step ", 0
 ; every setting bin\train reads (here, train\sched.asm and model_config). anything
 ; else is refused
 k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup", 0, "wd", 0
@@ -82,12 +91,12 @@ k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup",
           db "n_layer", 0, "d_model", 0, "n_head", 0, "n_kv_head", 0, "ffn", 0, "vocab", 0, "ctx", 0
           db "micro", 0, "rope_base", 0, "streams", 0, "fp8", 0, "adam16", 0, "recompute", 0
           db "muon", 0, "muon_beta", 0, "muon_scale", 0, "muon_lr", 0, "muon_nesterov", 0
-          db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, 0
+          db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, "forcetok", 0, 0
 e_unknown db "error: unknown setting (in the .cfg or on the command line): ", 0
 e_bare    db "error: one preset name, everything else is key=value. not: ", 0
 s_nan     db "  stopped: the loss or the gradient norm isn't a number at step ", 0
 s_badw    db "  stopped: the weights or adam's state aren't numbers at step ", 0
-e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs", 0
+e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs (the free figure only counts this program's share, theirs doesn't show)", 0
 e_vctx    db "val_ctx has to be a multiple of 64, no more than ctx, and divide micro x ctx", 0
 e_sched   db "this run was planned for a different number of steps (did tokens or batch change?). reschedule=1 goes on anyway", 0
 e_muonck  db "this run's checkpoints were written with muon=1, carry on with muon=1", 0
@@ -121,6 +130,7 @@ c_eps     dq 1e-8
 c_clip    dq 1.0
 c_temp    dq 0.8
 c_half    dq 0.5
+c_b2max   dq 0.99609375
 c_one     dq 1.0
 c_pi      dq 3.141592653589793
 c_nan     dq 0x7ff8000000000000
@@ -264,6 +274,10 @@ start:
     movzx eax, al
     mov [mdl_pick], eax
     call model_config
+    cmp qword [lctx], 0         ; while MD_T is still the short one
+    je .nolong
+    call long_batch
+.nolong:
     cmp dword [inlong], 0
     je .short
     mov rax, [lctx]             ; the long phase: longer rows, h and g redone
@@ -283,7 +297,10 @@ start:
     mov rax, [vram]
     add rax, 256 << 20          ; the context, loader buffers and a margin
     cmp rax, [free0]
-    jbe .fits
+    ja .novram
+    say "  vram_check: fits, going by this program's own share. other programs' gpu memory doesn't show on windows", 13, 10
+    jmp .fits
+.novram:
     lea rcx, [e_vram]
     call fatal
 .fits:
@@ -321,6 +338,10 @@ start:
     mov [prompt], rax
     call generate               ; gen="..." just samples from the checkpoint
 .train:
+    cmp qword [savebg], 0
+    je .go
+    call ck_reserve
+.go:
     call plan
     call trainloop
     ; loop only comes back when it's done
@@ -417,10 +438,13 @@ phase_check:
     mov edx, 131072
     call cfg_int
     mov rbx, rax
+    test rbx, rbx
+    jz .nobatch
     lea rcx, [k_tokens]
     mov edx, 100000000
     call cfg_int
     sub rax, [ltok]
+    jb .toofew
     add rax, rbx
     dec rax
     xor edx, edx
@@ -464,6 +488,39 @@ phase_check:
     add rsp, 32
     pop rbx
     ret
+.nobatch:
+    lea rcx, [e_lbatch]
+    call fatal
+.toofew:
+    lea rcx, [e_ltok]
+    call fatal
+
+; a step is batch rounded down to whole micro-batches, and those differ between
+; the phases unless batch divides evenly at both lengths
+long_batch:
+    sub rsp, 40
+    lea rcx, [k_batch]
+    mov edx, 131072
+    call cfg_int
+    mov r8, rax
+    mov rcx, [mdl+MD_B]
+    imul rcx, [mdl+MD_T]
+    xor edx, edx
+    div rcx
+    test rdx, rdx
+    jnz .bad
+    mov rax, r8
+    mov rcx, [mdl+MD_B]
+    imul rcx, [lctx]
+    xor edx, edx
+    div rcx
+    test rdx, rdx
+    jnz .bad
+    add rsp, 40
+    ret
+.bad:
+    lea rcx, [e_lbatch]
+    call fatal
 
 settings:
     sub rsp, 40
@@ -476,6 +533,17 @@ settings:
     cfgf opt+OP_WD, k_wd, c_wd
     cfgf opt+OP_B1, k_b1, c_b1
     cfgf opt+OP_B2, k_b2, c_b2
+    ; adamw16 rounds v to the nearest bf16 every step, so a change under half an
+    ; ulp is lost. an ulp is up to 2^-7 of the value: with 1 - beta2 under 2^-8
+    ; some v don't move even at zero gradient, and at 0.999 none ever comes down
+    cmp dword [mdl_adam16], 0
+    je .b2ok
+    movsd xmm0, [opt+OP_B2]
+    comisd xmm0, [c_b2max]
+    jbe .b2ok
+    lea rcx, [e_b2]
+    call fatal
+.b2ok:
     cfgf opt+OP_EPS, k_eps, c_eps
     cfgf opt+OP_CLIP, k_clip, c_clip
     cfgi seed, k_seed, 1337
@@ -735,6 +803,39 @@ dirs:
     add rsp, 40
     ret
 
+; the loaded checkpoint (hdr) and the data have to come from one tokenizer. the
+; rule for the old ones that don't say is chat\tokpick.asm's
+tok_match:
+    sub rsp, 40
+    mov rax, [hdr+CK_TOKHASH]
+    test rax, rax
+    jz .old
+    cmp rax, [ld_hash]
+    je .ok
+    lea rcx, [e_tokdiff]
+    call fatal
+.old:
+    lea rcx, [d_tok]
+    call file_map
+    test rax, rax
+    jz .force
+    cmp rdx, TKH_SIZE
+    jb .force
+    mov rax, [rax+TKH_HASH]
+    cmp rax, [ld_hash]
+    je .ok
+.force:
+    lea rcx, [k_force]
+    xor edx, edx
+    call cfg_int
+    test rax, rax
+    jnz .ok
+    lea rcx, [e_tokold]
+    call fatal
+.ok:
+    add rsp, 40
+    ret
+
 ; newest checkpoint, or fresh weights
 resume:
     sub rsp, 40
@@ -750,12 +851,19 @@ resume:
     lea rcx, [msg]
     lea rdx, [hdr]
     call ck_load
-    ; adam would read v = 0 for every matrix muon had, and wreck the weights
+    call tok_match
+    ; adam would read v = 0 for every matrix muon had, and wreck the weights. the
+    ; other way round muon would take adam's m for its momentum
     cmp qword [hdr+CK_MUON], 0
-    je .mok
+    je .wasadam
     cmp dword [mdl_muon], 0
     jne .mok
     lea rcx, [e_muonck]
+    call fatal
+.wasadam:
+    cmp dword [mdl_muon], 0
+    je .mok
+    lea rcx, [e_adamck]
     call fatal
 .mok:
     mov rax, [hdr+CK_STEP]
@@ -796,6 +904,7 @@ resume:
     mov rcx, rax
     lea rdx, [hdr]
     call ck_load
+    call tok_match
     call model_adam0
     say "  starting from the weights in "
     mov rcx, [rsp+32]
@@ -1116,6 +1225,11 @@ trainloop:
 .nphase:
     test r13d, r13d
     jz .fill
+    ; the val pass goes first, so this step's log line has its number
+    test r13d, 1
+    jz .rep
+    call val_loss
+.rep:
     mov rcx, r12
     call report
     lea rax, [r12+1]
@@ -1436,6 +1550,9 @@ report:
     lea rcx, [ev]
     mov rcx, [rcx+rbx*8]
     CU cuEventSynchronize
+    lea rax, [tgt]              ; 0 / 0 otherwise, say what it really was
+    cmp qword [rax+rbx*8], 0
+    je .none
     lea rsi, [hstats]
     mov rsi, [rsi+rbx*8]
     xorpd xmm0, xmm0
@@ -1519,6 +1636,10 @@ report:
     ret
 .bad:
     lea rcx, [s_nan]
+    lea rdx, [r12+1]
+    call diverged
+.none:
+    lea rcx, [s_notgt]
     lea rdx, [r12+1]
     call diverged
 
@@ -1783,13 +1904,12 @@ by_position:
     pop rbx
     ret
 
-; val loss, then a sample
+; the val loss val_loss just left, then a sample
 validate:
     push rbx
     push rsi
     push rdi
     sub rsp, 48
-    call val_loss
     lea rdi, [msg]
     emit "  ", 27, "[36mval ", 27, "[0m"
     mov rcx, rdi
