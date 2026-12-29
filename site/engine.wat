@@ -1186,6 +1186,11 @@
           (i32.load (global.get $XN)) (local.get $d))
         (call $mv (global.get $E) (i32.load (global.get $XN)) (i32.load (global.get $LOGITS))))))
 
+  ;; back to the first n tokens. what's after them in the kv cache just gets written over
+  (func (export "eng_rewind") (param $n i32)
+    (if (i32.lt_u (local.get $n) (i32.load (global.get $POS)))
+      (then (i32.store (global.get $POS) (local.get $n)))))
+
   (func $lmax (result f32)
     (local $l i32) (local $i i32) (local $m v128)
     (local.set $l (i32.load (global.get $LOGITS)))
@@ -1209,6 +1214,34 @@
       (br_if $x (i32.lt_u (local.get $i) (i32.load (global.get $V)))))
     (f64.sub (f64.add (call $log64 (f64.promote_f32 (call $hsum (local.get $acc)))) (f64.promote_f32 (local.get $m)))
              (f64.promote_f32 (f32.load (i32.add (local.get $l) (i32.shl (local.get $tgt) (i32.const 2)))))))
+
+  ;; the repetition penalty of chat\engine.asm: every token in the n (u16) at p counts
+  ;; once however often it's there, a positive logit is divided by rep and a negative one
+  ;; multiplied. goes on the logits before samp_pick. specials don't count, so <|end|>
+  ;; stays as likely as it was even if the list is a piece of the whole conversation.
+  ;; rep 1 is off, and so is 0, negative or nan (which is what leaving it out in js gives)
+  (func (export "samp_penalize") (param $p i32) (param $n i32) (param $rep f64)
+    (local $r f32) (local $i i32) (local $j i32) (local $t i32) (local $a i32) (local $x f32)
+    (if (i32.eqz (f64.gt (local.get $rep) (f64.const 0))) (then (return)))
+    (local.set $r (f32.demote_f64 (local.get $rep)))
+    (block $d (loop $l
+      (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $t (i32.load16_u (i32.add (local.get $p) (i32.shl (local.get $i) (i32.const 1)))))
+      (local.set $j (i32.const 0))
+      (block $had
+        (br_if $had (i32.ge_u (local.get $t) (i32.const 32752)))
+        (block $new (loop $seen
+          (br_if $new (i32.eq (local.get $j) (local.get $i)))
+          (br_if $had (i32.eq (i32.load16_u (i32.add (local.get $p) (i32.shl (local.get $j) (i32.const 1)))) (local.get $t)))
+          (local.set $j (i32.add (local.get $j) (i32.const 1)))
+          (br $seen)))
+        (local.set $a (i32.add (i32.load (global.get $LOGITS)) (i32.shl (local.get $t) (i32.const 2))))
+        (local.set $x (f32.load (local.get $a)))
+        (f32.store (local.get $a)
+          (select (f32.div (local.get $x) (local.get $r)) (f32.mul (local.get $x) (local.get $r))
+                  (f32.gt (local.get $x) (f32.const 0)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $l))))
 
   ;; the next token from the logits: temperature (0 = the most likely one), then
   ;; top-p among the 64 likeliest. u = a uniform random number in [0, 1)

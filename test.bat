@@ -64,6 +64,8 @@ echo == the webassembly engine vs bin\chat
 node site\test.mjs threads=12 || set BAD=1
 echo == the same with int4 weights
 node site\test.mjs threads=12 model=models\mnemonic-q4.mnm tol=2e-3 || set BAD=1
+echo == the browser chat's conversation
+node site\test-session.mjs threads=12 || set BAD=1
 
 :done
 echo.

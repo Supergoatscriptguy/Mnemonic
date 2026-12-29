@@ -1,8 +1,14 @@
 // checks the webassembly engine against the x86 one (bin\chat).
 //   node site\test.mjs [model=models\mnemonic-q8.mnm] [rows=1] [threads=all] [docs=2000] [tol=5e-4]
-//     [val=datasets\chat\val2048.tok] [q="Hi! Who are you?"] [max=60]
+//     [val=datasets\chat\val2048.tok] [q="Hi! Who are you?"] [max=60] [long="What is a black hole?"]
+//     [old=another-engine.wasm]
 // tol is how far the two losses may be apart. int4 needs more: the engines' int4 math
-// lands ~8e-4 apart on the 126M, against ~1e-5 for int8
+// lands ~8e-4 apart on the 126M, against ~1e-5 for int8.
+// long is a question whose reply the repetition penalty changes. with int8 and int4 weights
+// the two engines can go separate ways where the best two tokens are nearly tied (about
+// 0.1 at most on the 126M, never with f32), so another model may need a different one here.
+// old is a build from before a change that shouldn't have changed what a caller gets who
+// doesn't use the new things: it has to give the same logits and picks, bit for bit
 // the wasm runs exactly as on the page: one driver, helpers in worker threads,
 // one shared memory
 import { readFileSync } from 'node:fs'
@@ -108,6 +114,7 @@ for (let i = 0; i < want - 1; i++) workers.push(new Worker(new URL(import.meta.u
 const ready = new Int32Array(mem.buffer, 320, 1)
 while (Atomics.load(ready, 0) < want - 1) await new Promise(r => setTimeout(r, 5))
 const threads = e.set_threads(want)
+const native = [`model=${model}`, ...(arg('threads') ? [`threads=${want}`] : [])]   // for bin\chat
 
 // loss on the first rows of the chat val file, next to bin\chat's on the same rows.
 // the file packed for this model's context: bin\chat refuses any other
@@ -128,7 +135,7 @@ const threads = e.set_threads(want)
     }
   }
   const secs = (performance.now() - t0) / 1000
-  const out = execFileSync(path('bin/chat.exe'), [`model=${model}`, `eval=${vname}`, `rows=${rows}`], { cwd: root }).toString()
+  const out = execFileSync(path('bin/chat.exe'), [...native, `eval=${vname}`, `rows=${rows}`], { cwd: root }).toString()
   const m = out.match(/loss ([\d.]+) over (\d+) targets, ([\d.]+) tok\/s/)
   const loss = sum / cnt
   check(m && +m[2] === cnt && Math.abs(loss - +m[1]) < +arg('tol', 5e-4),
@@ -136,25 +143,101 @@ const threads = e.set_threads(want)
   console.log(`        wasm ${(rows * T / secs).toFixed(1)} tok/s on ${threads} threads, bin\\chat ${m ? m[3] : '?'} tok/s`)
 }
 
-// greedy reply, same as bin\chat temp=0 (without its repetition penalty, the wasm has none)
+// the repetition penalty by itself, on the logits the last step left: a token counts once
+// however often it's in the list, and nothing else moves by a bit
+const recent = e.alloc(2048)
+const list = toks => { new Uint16Array(mem.buffer, recent, 1024).set(toks); return toks.length }
+const logits = new Float32Array(mem.buffer, e.eng_get(24), e.eng_get(6))
+const bits = l => new Uint32Array(l.slice().buffer)
+const same = (a, b) => { const x = bits(a), y = bits(b); return x.length === y.length && x.every((v, i) => v === y[i]) }
+const penalized = (was, toks, rep) => {
+  const r = Math.fround(rep), l = was.slice()
+  for (const t of new Set(toks)) if (t < 32752) l[t] = was[t] > 0 ? was[t] / r : was[t] * r
+  return l
+}
 {
-  const q = arg('q', 'Hi! Who are you?')
-  const max = +arg('max', 60)
+  const was = logits.slice()
+  let hi = 0, lo = 0
+  was.forEach((x, i) => { if (x > was[hi]) hi = i; if (x < was[lo]) lo = i })
+  const toks = [hi, 1000, lo, hi, 2000, 1000, lo, hi, 32756, 32753]
+  let off = true
+  for (const rep of [1, 0, -1.05, NaN, undefined]) { e.samp_penalize(recent, list(toks), rep); off &&= same(logits, was) }
+  e.samp_penalize(recent, 0, 1.05)
+  check(off && same(logits, was), 'rep 1, 0, negative, nan or left out, and an empty list, leave the logits alone')
+  e.samp_penalize(recent, list(toks), 1.05)
+  check(was[hi] > 0 && was[lo] < 0 && !same(logits, was) && same(logits, penalized(was, toks, 1.05)) && logits[32756] === was[32756],
+    'rep 1.05 divides the positive logits and multiplies the negative ones, once each, <|end|> not at all')
+}
+
+// greedy replies, same as bin\chat temp=0. rep goes over the reply's last win tokens (always
+// 64 in bin\chat), and without one the sampler gets the logits as they are, like before
+// there was a penalty
+let slips = 0, passes = 0
+const greedy = (q, max, rep, win = 64) => {
   e.eng_reset()
   const prompt = [32752, 32753, ...encode(q), 32756, 32754]
   prompt.forEach((t, i) => e.eng_step(t, i === prompt.length - 1 ? 1 : 0))
-  const parts = []
-  for (let i = 0; i < max; i++) {
+  const toks = []
+  while (toks.length < max) {
+    if (rep) {
+      const was = logits.slice(), last = toks.slice(-win)
+      e.samp_penalize(recent, list(last), rep)
+      passes++
+      if (!same(logits, penalized(was, last, rep))) slips++
+    }
     const t = e.samp_pick(0, 0.9, 0.5)
     if (t >= 32752) break
-    parts.push(...bytes(t))
+    toks.push(t)
     e.eng_step(t, 1)
   }
-  const reply = new TextDecoder().decode(new Uint8Array(parts))
-  const out = execFileSync(path('bin/chat.exe'), [`model=${model}`, 'temp=0', 'rep=1', `max=${max}`], { cwd: root, input: q + '\n' }).toString()
-  const m = out.match(/\x1b\[0m {2}(.*?)\r\n\x1b\[90m/s)
-  const said = m && m[1].replace(/\r\n/g, '\n')
-  check(said === reply, `greedy "${q}" -> "${reply}"` + (m && said !== reply ? `, bin\\chat: "${said}"` : ''))
+  return toks
+}
+const said = (q, max, rep) => {
+  const out = execFileSync(path('bin/chat.exe'), [...native, 'temp=0', `rep=${rep}`, `max=${max}`], { cwd: root, input: q + '\n' }).toString()
+  const m = out.match(/\x1b\[0m {2}(.*?)\r\n\x1b\[90m {2}\[(\d+) tokens/s)
+  return m ? { text: m[1].replace(/\r\n/g, '\n'), n: +m[2] } : { text: '', n: -1 }
+}
+{
+  const long = arg('long', 'What is a black hole?')
+  for (const [q, max, rep] of [[arg('q', 'Hi! Who are you?'), +arg('max', 60), 1], [arg('q', 'Hi! Who are you?'), +arg('max', 60), 1.05], [long, 160, 1.05]]) {
+    const toks = greedy(q, max, rep), text = new TextDecoder().decode(new Uint8Array(toks.flatMap(t => [...bytes(t)])))
+    const x86 = said(q, max, rep), ok = x86.text === text && x86.n === toks.length
+    const show = t => JSON.stringify(t.length > 100 ? t.slice(0, 100) + '...' : t)
+    check(ok, `greedy, rep ${rep}: "${q}" -> ${show(text)}, ${toks.length} tokens` + (ok ? '' : `, bin\\chat: ${show(x86.text)}, ${x86.n}`))
+  }
+  const none = greedy(long, 160), one = greedy(long, 160, 1), pen = greedy(long, 160, 1.05)
+  check(none.join() === one.join(), `rep 1 picks the same ${one.length} tokens as no penalty at all`)
+  check(none.join() !== pen.join(), 'and rep 1.05 picks others on that question')
+  const wide = greedy(long, 300, 1.1, 512)
+  check(slips === 0 && wide.join() !== greedy(long, 300, 1.1).join(), `the logits of ${passes} penalties, 1.1 over 512 tokens too, are the plain js version's to the bit`)
+}
+
+// an older build next to this one, on the same prompts and the same random numbers
+if (arg('old')) {
+  const mem2 = new WebAssembly.Memory({ initial: 64, maximum: 65536, shared: true })
+  const o = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(arg('old'))), { env: { mem: mem2 } }).exports
+  const load = name => { const f = readFileSync(path(name)), p = o.alloc(f.length); new Uint8Array(mem2.buffer, p, f.length).set(f); return [p, f.length] }
+  o.tok_load(...load('datasets/tokenizer.bin'))
+  o.eng_load(...load(model))
+  const theirs = new Float32Array(mem2.buffer, o.eng_get(24), o.eng_get(6))
+  let picks = 0, off = 0
+  const qs = ['Tell me a story about a dog.', 'What is a black hole?', 'Explain how a car engine works.']
+  for (const temp of [0, 0.7]) for (const [k, q] of qs.entries()) {
+    const prompt = [32752, 32753, ...encode(q), 32756, 32754]
+    for (const x of [o, e]) { x.eng_reset(); prompt.forEach((t, i) => x.eng_step(t, i === prompt.length - 1 ? 1 : 0)) }
+    for (let i = 0, seed = 12345 + k; i < 200; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      const l = same(logits, theirs), a = o.samp_pick(temp, 0.9, seed / 2 ** 31), b = e.samp_pick(temp, 0.9, seed / 2 ** 31)
+      picks++
+      if (!l || a !== b) off++
+      if (a >= 32752) break
+      o.eng_step(a, 1)
+      e.eng_step(a, 1)
+    }
+  }
+  const gone = Object.keys(o).filter(k => !(k in e)), fresh = Object.keys(e).filter(k => !(k in o))
+  check(!off && !gone.length, `${picks} picks at temp 0 and 0.7: same logits and tokens as ${arg('old')}` + (off ? `, but not ${off}` : '') +
+    (gone.length ? `, exports gone: ${gone}` : '') + `, new exports: ${fresh.join(', ') || 'none'}`)
 }
 
 console.log(bad ? '  SOME CHECKS FAILED' : '  all passed')
