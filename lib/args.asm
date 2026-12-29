@@ -4,10 +4,14 @@ default rel
 bits 64
 %include "lib.inc"
 
-extern GetCommandLineA
+extern GetCommandLineA, ExitProcess
 
 MAXARGS equ 1024
 MAXCFG  equ 256
+
+section .rdata
+s_crlf  db 13, 10, 0
+e_noeq  db "error: no '=' on this line of the .cfg: ", 0
 
 section .bss
 argc    resq 1
@@ -88,7 +92,8 @@ cfg_add:
     ret
 
 ; rcx = path. eax = 1 if loaded, 0 if there's no such file.
-; lines are key = value, # starts a comment. strings are cut up in place
+; lines are key = value, # starts a comment. strings are cut up in place.
+; anything else is refused, it would be a setting that quietly does nothing
 global cfg_load
 cfg_load:
     push rbx
@@ -100,6 +105,11 @@ cfg_load:
     test rax, rax
     jz .done                    ; the buffer stays alive, entries point into it
     mov rsi, rax
+    cmp word [rsi], 0xbbef      ; windows editors like a bom
+    jne .line
+    cmp byte [rsi+2], 0xbf
+    jne .line
+    add rsi, 3
 .line:
     movzx eax, byte [rsi]
     test al, al
@@ -124,9 +134,13 @@ cfg_load:
     cmp al, 9
     je .keyend
     test al, al
-    jz .ok
+    jz .noeq
     cmp al, 10
-    je .next                    ; no '=', ignore the line
+    je .noeq
+    cmp al, 13
+    je .noeq
+    cmp al, '#'
+    je .noeq
     inc rsi
     jmp .key
 .keyend:
@@ -142,7 +156,7 @@ cfg_load:
     jmp .eq
 .eqchk:
     cmp al, '='
-    jne .eol
+    jne .noeq
     mov byte [r12], 0
     inc rsi
 .vws:
@@ -207,6 +221,34 @@ cfg_load:
     jmp .line
 .ok:
     mov eax, 1
+    jmp .done
+.noeq:                          ; rdi = the line. cut it off and name it
+    mov rsi, rdi
+.cut:
+    movzx eax, byte [rsi]
+    test al, al
+    jz .back
+    cmp al, 10
+    je .back
+    cmp al, 13
+    je .back
+    cmp al, '#'
+    je .back
+    inc rsi
+    jmp .cut
+.back:                          ; it starts with something that isn't a space
+    cmp byte [rsi-1], ' '
+    je .back1
+    cmp byte [rsi-1], 9
+    jne .say
+.back1:
+    dec rsi
+    jmp .back
+.say:
+    mov byte [rsi], 0
+    lea rcx, [e_noeq]
+    mov rdx, rdi
+    call cfg_refuse
 .done:
     add rsp, 40
     pop r12
@@ -249,6 +291,57 @@ cfg_args:
     pop rsi
     pop rbx
     ret
+
+; rcx = every key a program reads, zero terminated strings, an empty one ends them.
+; rax = the first key from the file or the command line that isn't one, or 0. a
+; misspelled one would otherwise do nothing and the run get taken for what it says
+global cfg_unknown
+cfg_unknown:
+    lea r9, [cfg]
+    xor r8d, r8d
+.key:
+    cmp r8, [ncfg]
+    jae .none
+    mov rax, r8
+    shl rax, 4
+    mov rax, [r9+rax]
+    mov r10, rcx                ; through the list
+.try:
+    cmp byte [r10], 0
+    je .done                    ; rax = the key
+    xor edx, edx
+.cmp:
+    mov r11b, [r10+rdx]
+    cmp r11b, [rax+rdx]
+    jne .skip
+    inc rdx
+    test r11b, r11b
+    jnz .cmp
+    inc r8
+    jmp .key
+.skip:
+    cmp byte [r10], 0
+    lea r10, [r10+1]
+    jne .skip
+    jmp .try
+.none:
+    xor eax, eax
+.done:
+    ret
+
+; rcx = what's wrong, rdx = the word it's about. prints both and exits with 1
+global cfg_refuse
+cfg_refuse:
+    sub rsp, 40
+    mov [rsp+32], rdx
+    call print_z
+    mov rcx, [rsp+32]
+    call print_z
+    lea rcx, [s_crlf]
+    call print_z
+    call con_restore
+    mov ecx, 1
+    call ExitProcess
 
 ; rcx = key. rax = value string or 0
 cfg_find:

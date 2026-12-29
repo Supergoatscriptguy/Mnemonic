@@ -43,6 +43,13 @@ file_create:
     mov r8d, CREATE_ALWAYS
     jmp opener
 
+; an existing file, writes go over it from the start and nothing is cut off
+global file_edit
+file_edit:
+    mov edx, GENERIC_WRITE
+    mov r8d, OPEN_EXISTING
+    jmp opener
+
 ; creates it if needed, every write lands at the end
 global file_append
 file_append:
