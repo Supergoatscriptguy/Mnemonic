@@ -11,7 +11,7 @@ rem the tools too, so nothing rots unnoticed
 for %%t in (pqinfo pqcat extract docsinfo download chatdocs distill) do (
     call .\build.bat data\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
-for %%t in (bpetrain tokenize tokshow cleanval longdoc mixtok) do (
+for %%t in (bpetrain tokenize tokshow cleanval longdoc mixtok rowpack) do (
     call .\build.bat tokenizer\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 for %%t in (gpuinfo gpubench) do (
