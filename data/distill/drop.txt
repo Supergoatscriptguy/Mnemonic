@@ -12,7 +12,6 @@ the chat
 chat log
 word for word
 changed the subject
-first message
 {
 }
 # the background text
@@ -46,6 +45,10 @@ provided text
 these words
 they mention
 they mentioned
+spokesperson
+officials said
+police said
+authorities said
 table #
 figure #
 fig. #
@@ -54,7 +57,6 @@ section #
 page #
 appendix #
 exhibit #
-unit #
 lesson #
 .com
 .org

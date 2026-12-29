@@ -1937,7 +1937,7 @@ keys:
     pop rbx
     ret
 
-; words in the replies, and a hash of how the chat starts
+; words in the replies, and a hash of the whole chat
 tally:
     push rsi
     push rdi
@@ -1964,21 +1964,25 @@ tally:
     cmp rsi, [r15+CV_N]
     jb .msg
     mov [r15+CV_WORDS], rdi
-    xor ecx, ecx
+    mov r8, 0xcbf29ce484222325  ; fnv-1a
+    mov r9, 0x100000001b3
+    xor esi, esi
+.part:
+    mov rcx, rsi
     call bounds
-    mov rsi, rcx
-    mov ecx, 1
-    call bounds
-    mov rax, 0xcbf29ce484222325 ; fnv-1a
-    mov r8, 0x100000001b3
 .hash:
-    movzx ecx, byte [rsi]
-    xor rax, rcx
-    imul rax, r8
-    inc rsi
-    cmp rsi, rdx
+    movzx eax, byte [rcx]
+    xor r8, rax
+    imul r8, r9
+    inc rcx
+    cmp rcx, rdx
     jb .hash
-    mov [r15+CV_HASH], rax
+    xor r8, 10                  ; no message has a newline in it, so this is where one ends
+    imul r8, r9
+    inc esi
+    cmp rsi, [r15+CV_N]
+    jb .part
+    mov [r15+CV_HASH], r8
     add rsp, 40
     pop rdi
     pop rsi

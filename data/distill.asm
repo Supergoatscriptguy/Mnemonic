@@ -24,6 +24,7 @@
 ; before the first chat the teacher makes lists of first names and of things (names.txt,
 ; things.txt), and every chat that needs one is told which. left to itself it calls
 ; everybody the same, and we'd have to guess what the user is supposed to have said.
+; only one can work on an out= at a time, it holds x.lock and a second one stops right away.
 ; ollama needs OLLAMA_NUM_PARALLEL at least as high as parallel=, data\distill\serve.bat does that
 ; uses: data\json data\ollama data\convo data\freq
 ; libs: winhttp.lib
@@ -39,6 +40,7 @@ extern convo_parse, convo_write, convo_teach, convo_find
 extern convo_drops, convo_ndrops, convo_maxasst, convo_maxuser
 extern freq_build, freq_of, freq_docs, isword
 extern AcquireSRWLockExclusive, ReleaseSRWLockExclusive, Sleep, ExitProcess
+extern CreateFileA, GetLastError
 
 MAXPAR   equ 64
 MAXJOBS  equ 1 << 21
@@ -112,6 +114,7 @@ empty    db 0
 s_txt    db ".txt", 0
 s_raw    db ".jsonl", 0
 s_drop   db "-dropped.txt", 0
+s_lock   db ".lock", 0
 f_rules  db "rules", 0
 f_names  db "names", 0
 f_things db "things", 0
@@ -168,6 +171,7 @@ e_bad    db "that's not a .docs file", 0
 e_mine   db "that .txt wasn't made by distill (there's no .jsonl next to it), pick another out=", 0
 e_other  db "that .jsonl was made with other settings or prompts, pick another out= (count=0 still works)", 0
 e_write  db "can't write to out=", 0
+e_raw    db "the .jsonl of that out= is there but can't be opened, so nothing was touched. does something else have it open?", 0
 e_http   db "can't open winhttp", 0
 e_mem    db "out of memory", 0
 e_many   db "count is limited to 2 million", 0
@@ -894,12 +898,45 @@ buffers:
     pop rbx
     ret
 
+; two of them on one out= would write over each other's files. this handle stays open until
+; we're gone, and windows deletes the file then, also after a crash
+lock_out:
+    sub rsp, 56
+    lea rcx, [s_lock]
+    call out_name
+    mov rcx, rax
+    mov edx, 0x40000000         ; GENERIC_WRITE
+    xor r8d, r8d                ; nobody else gets to open it
+    xor r9d, r9d
+    mov qword [rsp+32], 4       ; OPEN_ALWAYS, a power cut can leave one lying around
+    mov qword [rsp+40], 0x04000000 ; FILE_FLAG_DELETE_ON_CLOSE
+    mov qword [rsp+48], 0
+    call CreateFileA
+    cmp rax, -1
+    je .bad
+    add rsp, 56
+    ret
+.bad:
+    call GetLastError
+    cmp eax, 32                 ; ERROR_SHARING_VIOLATION
+    je .taken
+    lea rcx, [e_write]
+    call fatal
+.taken:
+    say 13, 10, "another distill is working on "
+    mov rcx, [outpre]
+    call print_z
+    say 13, 10
+    call con_restore
+    mov ecx, 1
+    call ExitProcess
+
 ; makes the folders, goes through what an earlier run left, opens everything for appending
 open_out:
     push rbx
     push rsi
     push rdi
-    sub rsp, 32
+    sub rsp, 48
     mov rsi, [outpre]
     lea rdi, [path]
 .dir:
@@ -919,6 +956,7 @@ open_out:
     stosb
     jmp .dir
 .files:
+    call lock_out
     lea rcx, [s_raw]
     call out_name
     mov rcx, rax
@@ -926,7 +964,6 @@ open_out:
     mov ebx, eax
     lea rcx, [s_txt]
     call out_name
-    mov rsi, rax
     test ebx, ebx
     jnz .ours
     mov rcx, rax
@@ -936,7 +973,32 @@ open_out:
     lea rcx, [e_mine]
     call fatal
 .ours:
-    mov rcx, rsi
+    ; the .jsonl is the one that can't be made again. it's never opened in a way that empties
+    ; it, and nothing else gets written before we know what's in it
+    lea rcx, [s_raw]
+    call out_name
+    mov rcx, rax
+    call file_append
+    mov rsi, rax
+    cmp rax, -1
+    je .unread
+    mov rcx, rax
+    call file_size
+    xor edi, edi
+    test rax, rax
+    jz .read                    ; new, or made but nothing got into it
+    lea rcx, [s_raw]
+    call out_name
+    mov rcx, rax
+    call file_map
+    mov rdi, rax
+    mov [rsp+32], rdx
+    test rax, rax
+    jz .unread
+.read:
+    lea rcx, [s_txt]
+    call out_name
+    mov rcx, rax
     call file_create
     mov [f_txt], rax
     cmp rax, -1
@@ -948,57 +1010,49 @@ open_out:
     mov [f_dropt], rax
     cmp rax, -1
     je .bad
-    test ebx, ebx
+    test rdi, rdi
     jz .new
+    mov rcx, rdi
+    mov rdx, [rsp+32]
+    mov r8, rsi
     call replay
-    lea rcx, [s_raw]
-    call out_name
-    mov rcx, rax
-    call file_append
-    mov [f_rawh], rax
-    cmp rax, -1
-    je .bad
     jmp .done
 .new:
-    lea rcx, [s_raw]
-    call out_name
-    mov rcx, rax
-    call file_append
-    mov [f_rawh], rax
-    cmp rax, -1
-    je .bad
-    mov rcx, rax
+    mov rcx, rsi
     lea rdx, [settings]
     mov r8, [setlen]
     call file_write
     mov dword [same], 1
 .done:
-    add rsp, 32
+    mov [f_rawh], rsi
+    add rsp, 48
     pop rdi
     pop rsi
     pop rbx
     ret
+.unread:
+    lea rcx, [e_raw]
+    test ebx, ebx
+    jnz .die
 .bad:
     lea rcx, [e_write]
+.die:
     call fatal
 
-; every answer in the .jsonl again, as if it just came in
+; every answer in the .jsonl again, as if it just came in. rcx = all of it, rdx = its size,
+; r8 = the handle for adding to it
 replay:
     push rbx
     push rsi
     push rdi
     push r12
     push r13
-    sub rsp, 32
-    lea rcx, [s_raw]
-    call out_name
-    mov rcx, rax
-    call file_map
-    test rax, rax
-    jz .empty
-    mov rsi, rax
-    lea r12, [rax+rdx]          ; end
-    mov r13, rax
+    push r14
+    sub rsp, 40
+    mov rsi, rcx
+    lea r12, [rcx+rdx]          ; end
+    mov r13, rcx
+    mov r14, r8
     lea rbx, [tstate]
     cmp rdx, [setlen]
     jb .line
@@ -1042,34 +1096,13 @@ replay:
     call file_unmap
     test rbx, rbx
     jz .done
-    lea rcx, [s_raw]            ; end the torn line, or the next one gets glued to it
-    call out_name
-    mov rcx, rax
-    call file_append
-    mov rbx, rax
-    mov rcx, rax
+    mov rcx, r14                ; end the torn line, or the next one gets glued to it
     lea rdx, [newline]
     mov r8d, 1
     call file_write
-    mov rcx, rbx
-    call file_close
-    jmp .done
-.empty:
-    ; made, but nothing got into it
-    lea rcx, [s_raw]
-    call out_name
-    mov rcx, rax
-    call file_create
-    mov rbx, rax
-    mov rcx, rax
-    lea rdx, [settings]
-    mov r8, [setlen]
-    call file_write
-    mov rcx, rbx
-    call file_close
-    mov dword [same], 1
 .done:
-    add rsp, 32
+    add rsp, 40
+    pop r14
     pop r13
     pop r12
     pop rdi
@@ -2701,7 +2734,7 @@ sort_out:
     test r12d, r12d
     jnz .file
     call seen
-    mov eax, C_REPEAT           ; same opening as another one
+    mov eax, C_REPEAT           ; we have that very chat
     jnz .late
     call too_often
     mov eax, C_SAME
@@ -2849,7 +2882,7 @@ count_new:
     add rsp, 40
     ret
 
-; zf clear if a chat that starts like this one's (rbx) is in already, else it's in now
+; zf clear if this chat (rbx) is in already, word for word, else it's in now
 seen:
     mov rax, [rbx+T_CV+CV_HASH]
     or rax, 1                   ; 0 = free

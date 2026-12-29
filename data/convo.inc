@@ -9,7 +9,7 @@ CV_LOW    equ 16                ; buffer: the same in lower case, for searching
 CV_N      equ 24                ; messages
 CV_BYTES  equ 32                ; text in them
 CV_WORDS  equ 40                ; words in the assistant's
-CV_HASH   equ 48                ; of the first question and answer
+CV_HASH   equ 48                ; of the whole chat
 CV_TURNS  equ 56                ; how many messages the user was supposed to write
 CV_SRC    equ 64                ; the background text it got, 0 terminated, empty if there wasn't any
 CV_SLOW   equ 72                ; buffer: that in lower case
