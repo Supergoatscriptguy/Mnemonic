@@ -29,11 +29,20 @@ roles    db ROLE_USER, 4, "user"
 ; length, word
 greets   db 3, "hey", 2, "hi", 5, "hello", 4, "hiya", 4, "heya", 2, "yo", 0
 selfs    db 1, "i", 2, "my", 2, "me", 4, "mine", 2, "we", 3, "our", 2, "us", 0
+; a question starts with one of these if it has no question mark
 asks     db 4, "what", 5, "whats", 3, "who", 4, "whos", 5, "which", 5, "where", 4, "when", 3, "how"
-         db 6, "remind", 4, "tell", 5, "guess", 8, "remember", 6, "forgot", 1, "?", 0
+         db 4, "tell", 5, "guess", 0
+; these ask from anywhere: i forgot who i was waiting for
+marks    db 1, "?", 8, "remember", 6, "remind", 6, "forgot", 0
+backs    db 4, "that", 3, "the", 0
 ; a question about something said before
 recallw  db 8, "remember", 6, "remind", 6, "forgot", 6, "forget", 7, "earlier", 9, "mentioned", 5, "again"
          db 6, "i said", 6, "i told", 5, "did i", 0
+; what can be in front of the ** that starts a **bold** one, what can't be in front of the one that
+; ends it, and what comes after that
+opens    db ' ', 9, "([{'", '"', 0
+sums     db " 0123456789()[]{}+-*/%^=<>|&~", 9, 0
+shuts    db ' ', 9, ".,;:!?)]}'", '"', 0
 points   db 4, "this", 5, "these", 5, "those", 0
 claimw   db 13, "you mentioned", 8, "you said", 11, "you told me", 0
 
@@ -130,6 +139,8 @@ convo_parse:
     mov [r15+CV_OFF+rax*4], ecx
     mov [r15+CV_ROLE+rax], r13b
     inc qword [r15+CV_N]
+    call unbold
+    jnz .extra
     call copy
     jmp .next
 .more:
@@ -140,16 +151,21 @@ convo_parse:
     add rcx, [r15+CV_CLEAN]
     cmp rcx, rdi
     jne .extra                  ; the marker had a line of its own, this is the text
+    call unbold
+    jnz .extra
     call copy
 .next:
     mov rsi, r12
     jmp .line
 .intro:
-    ; "here's the chat you asked for" is fine, but not if it's a message with a typo in its marker
+    ; "here's the chat you asked for" is fine, but not if it's a message with a typo in its
+    ; marker, or one like USER (turn 1):
     mov rcx, rsi
     mov rdx, rbx
     call shouted
     test eax, eax
+    jnz .extra
+    call labelled
     jz .next
 .extra:
     ; a message is one line. more of them are lists, the teacher's own remarks, and
@@ -473,6 +489,146 @@ shouted:
     ret
 .no:
     xor eax, eax
+    ret
+
+; rsi..rbx = a line. zf clear if it starts with one word and a colon, with nothing between them
+; but digits, signs and things in brackets
+labelled:
+    lea r9, [isword]
+    lea rdx, [rsi+30]
+    cmp rdx, rbx
+    cmova rdx, rbx
+    mov rcx, rsi
+.lead:
+    cmp rcx, rdx
+    jae .no
+    movzx eax, byte [rcx]
+    inc rcx
+    cmp byte [r9+rax], 0
+    je .lead
+.word:
+    cmp rcx, rdx
+    jae .no
+    movzx eax, byte [rcx]
+    inc rcx
+    cmp byte [r9+rax], 0
+    jne .word
+.after:
+    cmp al, ':'
+    je .yes
+    cmp al, '('
+    jne .skip
+.group:
+    cmp rcx, rdx
+    jae .no
+    inc rcx
+    cmp byte [rcx-1], ')'
+    jne .group
+.skip:
+    cmp rcx, rdx
+    jae .no
+    movzx eax, byte [rcx]
+    inc rcx
+    lea r8d, [rax-'0']
+    cmp r8d, 10
+    jb .skip
+    cmp byte [r9+rax], 0
+    je .after
+.no:
+    cmp eax, eax
+    ret
+.yes:
+    test esp, esp
+    ret
+
+; rsi..rbx = a message. zf clear if there's a ** in it that isn't clearly **bold**, like in 2**10,
+; f(**kw) and x ** 2. copy takes them all out, and those would turn into something else
+unbold:
+    mov rcx, rsi
+    xor r8d, r8d                ; inside `code`
+    xor r10d, r10d              ; inside **bold**
+.next:
+    lea rdx, [rcx+1]
+    cmp rdx, rbx
+    jae .end
+    cmp word [rcx], '**'
+    je .stars
+    cmp byte [rcx], '`'
+    mov rcx, rdx
+    jne .next
+    cmp byte [rcx], '`'         ; a few in a row are one
+    je .next
+    xor r8d, 1
+    jmp .next
+.stars:
+    inc rdx
+    test r8d, r8d
+    jz .front
+    mov rax, rdx                ; only if there's another ` to end it
+.close:
+    cmp rax, rbx
+    jae .front
+    inc rax
+    cmp byte [rax-1], '`'
+    jne .close
+    jmp .yes
+.front:
+    mov eax, ' '                ; what's in front of it
+    cmp rcx, rsi
+    je .behind
+    mov al, [rcx-1]
+    cmp word [rcx-3], 0x80e2    ; a curly quote or a long dash
+    jne .behind
+    mov al, '"'
+.behind:
+    mov ecx, ' '
+    cmp rdx, rbx
+    jae .which
+    mov cl, [rdx]
+    cmp word [rdx], 0x80e2
+    jne .which
+    mov cl, '"'
+.which:
+    xor r11d, r11d              ; 1 = it can start one, 2 = it can end one
+    cmp cl, ' '
+    jbe .ends
+    lea r9, [opens]
+    call among
+    jne .ends
+    inc r11d
+.ends:
+    lea r9, [sums]
+    call among
+    je .turn
+    mov al, cl
+    lea r9, [shuts]
+    call among
+    jne .turn
+    add r11d, 2
+.turn:
+    lea eax, [r10+1]            ; whose turn it is. both, like in "**", is no good either
+    cmp r11d, eax
+    jne .out
+    xor r10d, 1
+    mov rcx, rdx
+    jmp .next
+.end:
+    test r10d, r10d
+.out:
+    ret
+.yes:
+    test esp, esp
+    ret
+
+; zf set if al is one of the characters at r9
+among:
+    cmp al, [r9]
+    je .done
+    inc r9
+    cmp byte [r9-1], 0
+    jne among
+    test esp, esp
+.done:
     ret
 
 ; appends rsi..rbx at rdi without **bold**, and with plain quotes and spaces
@@ -1551,16 +1707,13 @@ has_stem:
     ret
 
 ; eax = 1 if the user says the detail early on and asks for it later, without saying it
-; again, and the reply has it. asking means a question about themselves that picks up
-; another word from the message with the detail in it, or says something like "remember".
-; that the detail just turns up again isn't enough
+; again, and the reply has it. that the detail just turns up again isn't enough, but
+; nobody checks if the question fits it
 recalls:
     push rbx
     push rsi
     push rdi
     push r12
-    push r13
-    push r14
     sub rsp, 40
     mov rsi, [r15+CV_FLEN]
     lea rdi, [r15+CV_FACT]
@@ -1573,7 +1726,6 @@ recalls:
     call .in
     jz .no
 .planted:
-    mov r14, rbx
     call greeted
     jnz .no
     add ebx, 5
@@ -1603,8 +1755,6 @@ recalls:
     xor eax, eax
 .done:
     add rsp, 40
-    pop r14
-    pop r13
     pop r12
     pop rdi
     pop rsi
@@ -1736,52 +1886,61 @@ greeted:
     pop r12
     ret
 
-; rbx = the user's message before the reply, r14 = the one with the detail. eax = 1 if
-; it asks for something from there
+; rbx = the user's message before the reply. eax = 1 if it's a question that's about
+; themselves or about something from before. it doesn't have to share a word with the
+; message that has the detail in it, people ask for a latte with "what was that drink i had?"
 asked:
     push rsi
     push rdi
     push r12
-    push r13
-    sub rsp, 40
+    sub rsp, 32
     mov rcx, rbx
     call bounds
+    mov r12, rcx
     mov rsi, rcx
     mov rdi, rdx
+    call next_word
+    test rax, rax
+    jz .done
+    mov rcx, rax
+    mov rdx, rsi
+    mov rsi, r12
     lea r8, [asks]
+    call find_any
+    mov r12, rax                ; the first word asks
+    test rax, rax
+    jnz .about
+    mov rcx, rsi
+    mov rdx, rdi
+    lea r8, [marks]
     call find_any
     test rax, rax
     jz .done
+.about:
     mov rcx, rsi
     mov rdx, rdi
     lea r8, [selfs]
     call find_any
     test rax, rax
-    jz .done
+    jnz .yes
     mov rcx, rsi
     mov rdx, rdi
     lea r8, [recallw]
     call find_any
     test rax, rax
     jnz .yes
-.word:
-    call next_word
+    test r12, r12
+    jz .done
+    mov rcx, rsi                ; what was the apartment number?
+    mov rdx, rdi
+    lea r8, [backs]
+    call find_any
     test rax, rax
     jz .done
-    mov r12, rax
-    mov r13, rsi
-    mov rcx, rax
-    mov rdx, rsi
-    call content
-    jnc .word
-    mov rcx, r14
-    call has_stem
-    jz .word
 .yes:
     mov eax, 1
 .done:
-    add rsp, 40
-    pop r13
+    add rsp, 32
     pop r12
     pop rdi
     pop rsi

@@ -29,8 +29,6 @@ the document
 this document
 the study
 this study
-a study
-one study
 recent study
 recent studies
 participants
@@ -49,6 +47,7 @@ spokesperson
 officials said
 police said
 authorities said
+<researchers said
 table #
 figure #
 fig. #
