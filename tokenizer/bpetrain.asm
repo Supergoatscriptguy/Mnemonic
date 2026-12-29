@@ -1,5 +1,8 @@
 ; bpetrain file.docs ... [bytes=1e9] [merges=32496] [out=datasets\tokenizer.bin] [naive=0]
+; [ver=2] [chat=file.docs chatbytes=1e8]
 ; learns the bpe merges from the first `bytes` of text in the given .docs files.
+; ver=2 splits exactly like llama.cpp's llama-bpe (see pretok.asm). chat= puts the
+; first chatbytes of that file in too, counted as part of bytes
 ; writes the tokenizer and, next to it, a readable vocab (.vocab.txt)
 ; uses: tokenizer\pretok tokenizer\bpe
 default rel
@@ -15,10 +18,14 @@ k_bytes  db "bytes", 0
 k_merges db "merges", 0
 k_out    db "out", 0
 k_naive  db "naive", 0
+k_ver    db "ver", 0
+k_chat   db "chat", 0
+k_cbytes db "chatbytes", 0
+d_none   db 0
 d_out    db "datasets\tokenizer.bin", 0
 s_vocab  db ".vocab.txt", 0
 s_tmp    db ".tmp", 0
-usage    db "usage: bpetrain file.docs ... [bytes=1e9] [merges=32496] [out=...] [naive=0]", 13, 10, 0
+usage    db "usage: bpetrain file.docs ... [bytes=1e9] [merges=32496] [out=...] [naive=0] [ver=2] [chat=... chatbytes=N]", 13, 10, 0
 e_docs   db "not a .docs file", 0
 e_write  db "couldn't write the tokenizer", 0
 specials db "<|bos|>", 0, "<|user|>", 0, "<|assistant|>", 0, "<|system|>", 0, "<|end|>", 0
@@ -28,6 +35,8 @@ section .bss
 alignb 8
 job      resb BT_SIZE
 budget   resq 1
+chatf    resq 1                 ; chat= path, empty if there isn't one
+cbytes   resq 1
 ndocs    resq 1
 docs     resq 1
 tbytes   resq 1
@@ -79,6 +88,21 @@ start:
     xor edx, edx
     call cfg_int
     mov [job+BT_NAIVE], rax
+    lea rcx, [k_ver]
+    mov edx, 1
+    call cfg_int
+    xor ecx, ecx
+    cmp rax, 2
+    sete cl
+    mov [job+BT_LLAMA], rcx
+    lea rcx, [k_chat]
+    lea rdx, [d_none]
+    call cfg_str
+    mov [chatf], rax
+    lea rcx, [k_cbytes]
+    mov edx, 100000000
+    call cfg_int
+    mov [cbytes], rax
     lea rcx, [k_out]
     lea rdx, [d_out]
     call cfg_str
@@ -96,17 +120,19 @@ start:
     je .cn
     lea rax, [argv]
     mov rcx, [rax+r12*8]
-    call file_map
-    test rax, rax
-    jz .bad
-    mov rcx, DOCS_MAGIC
-    cmp [rax], rcx
-    jne .bad
-    add r15, [rax+DH_NDOCS]
+    call ndocs_in
+    add r15, rax
 .cn:
     inc r12
     jmp .count
 .counted:
+    mov rax, [chatf]
+    cmp byte [rax], 0
+    je .nochat
+    mov rcx, rax
+    call ndocs_in
+    add r15, rax
+.nochat:
     test r15, r15
     jnz .alloc
     lea rcx, [usage]
@@ -121,6 +147,14 @@ start:
     ; second pass: (ptr, len) for every doc until we have enough bytes
     mov rdi, rax
     xor ebx, ebx                ; bytes taken
+    mov rcx, [chatf]
+    cmp byte [rcx], 0
+    je .main
+    mov rax, [cbytes]
+    cmp rax, [budget]
+    cmova rax, [budget]
+    call take
+.main:
     mov r12d, 1
 .files:
     cmp r12, [argc]
@@ -132,29 +166,8 @@ start:
     je .fn
     lea rax, [argv]
     mov rcx, [rax+r12*8]
-    call file_map               ; mapped again, same pages, and it stays mapped
-    mov rsi, rax
-    mov r13, [rsi+DH_OFFS]
-    add r13, rsi
-    mov r14, [rsi+DH_TEXT]
-    add r14, rsi
-    xor ecx, ecx
-.d:
-    cmp rcx, [rsi+DH_NDOCS]
-    jae .fn
-    cmp rbx, [budget]
-    jae .took
-    mov rax, [r13+rcx*8]
-    mov rdx, [r13+rcx*8+8]
-    sub rdx, rax
-    add rax, r14
-    mov [rdi], rax
-    mov [rdi+8], rdx
-    add rdi, 16
-    add rbx, rdx
-    inc qword [ndocs]
-    inc rcx
-    jmp .d
+    mov rax, [budget]
+    call take
 .fn:
     inc r12
     jmp .files
@@ -204,6 +217,10 @@ start:
 .save:
     ; tokenizer: header, then the merges
     mov rax, TK_MAGIC
+    cmp qword [job+BT_LLAMA], 0
+    je .magic
+    mov rax, TK_MAGIC2
+.magic:
     mov [hdr+TKH_MAGIC], rax
     mov dword [hdr+TKH_VOCAB], VOCAB
     mov rax, [job+BT_DONE]
@@ -214,6 +231,8 @@ start:
     mov rdx, [job+BT_DONE]
     shl rdx, 2
     call whash
+    mov rcx, [job+BT_LLAMA]
+    lea rax, [rax+rcx*2]        ; so the same merges split the other way don't pass for these
     mov [hdr+TKH_HASH], rax
     ; into out.tmp, then renamed over out, so a failed write leaves the old one
     lea rcx, [tmpp]
@@ -262,12 +281,64 @@ start:
     call con_restore
     xor ecx, ecx
     call ExitProcess
-.bad:
-    lea rcx, [e_docs]
-    call fatal
 .werr:
     lea rcx, [e_write]
     call fatal
+
+; rcx = .docs path. rax = how many docs it has
+ndocs_in:
+    sub rsp, 40
+    call file_map
+    test rax, rax
+    jz .bad
+    mov rcx, DOCS_MAGIC
+    cmp [rax], rcx
+    jne .bad
+    mov rax, [rax+DH_NDOCS]
+    add rsp, 40
+    ret
+.bad:
+    lea rcx, [e_docs]
+    call fatal
+
+; rcx = .docs path, rax = stop once rbx (bytes taken) gets here. adds its docs at rdi
+take:
+    push rsi
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov r15, rax
+    call file_map               ; mapped again, same pages, and it stays mapped
+    mov rsi, rax
+    mov r13, [rsi+DH_OFFS]
+    add r13, rsi
+    mov r14, [rsi+DH_TEXT]
+    add r14, rsi
+    xor ecx, ecx
+.d:
+    cmp rcx, [rsi+DH_NDOCS]
+    jae .done
+    cmp rbx, r15
+    jae .done
+    mov rax, [r13+rcx*8]
+    mov rdx, [r13+rcx*8+8]
+    sub rdx, rax
+    add rax, r14
+    mov [rdi], rax
+    mov [rdi+8], rdx
+    add rdi, 16
+    add rbx, rdx
+    inc qword [ndocs]
+    inc rcx
+    jmp .d
+.done:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop rsi
+    ret
 
 ; rcx = arg. eax = 1 if it's a file name rather than key=value
 isfile:

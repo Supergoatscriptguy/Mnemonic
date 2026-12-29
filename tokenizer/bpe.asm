@@ -118,7 +118,12 @@ count_task:
     jae .ndoc
     mov rcx, rsi
     mov rdx, r14
+    xor r8d, r8d
+    mov rax, [job]
+    cmp qword [rax+BT_LLAMA], 0
+    jne .split
     mov r8d, 2
+.split:
     call pretok_next
     mov r15, rax
     mov rdx, rax

@@ -2,8 +2,11 @@
 ; gpt-4 split pattern done by hand (with 1-2 digit groups, like nanochat):
 ;   '(?i:[sdmt]|ll|ve|re) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,2}
 ;   | ' '?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n] | \s+(?!\S) | \s+
-; unicode is simplified: non-ascii counts as a letter, except the blocks that
-; are mostly punctuation and symbols (U+0080-00BF, U+2000-2FFF, U+3000-303F, emoji)
+; two modes. the old one (tokenizer v1) simplifies unicode: non-ascii counts as
+; a letter, except the blocks that are mostly punctuation and symbols
+; (U+0080-00BF, U+2000-2FFF, U+3000-303F, emoji)
+; the other one (v2) is llama.cpp's llama-bpe to the letter: \p{N}{1,3} and its
+; own classes for every code point
 default rel
 bits 64
 
@@ -34,10 +37,12 @@ ascii_cls:
   %assign i i+1
 %endrep
 
+%include "tokenizer/unicode.inc"
+
 section .text
 
 ; class of the character at rsi (r11 = end of text). eax = class, ecx = its length.
-; touches rax, rcx, rdx only
+; r9d = 1 for real unicode. touches rax, rcx, rdx only
 cls:
     movzx eax, byte [rsi]
     mov ecx, 1
@@ -47,6 +52,8 @@ cls:
     movzx eax, byte [rdx+rax]
     ret
 .hi:
+    test r9d, r9d
+    jnz ucls
     mov edx, eax
     mov eax, C_L
     cmp edx, 0xc0
@@ -93,8 +100,82 @@ cls:
 .done:
     ret
 
+; the rest of cls for llama-bpe. decodes the way llama.cpp does: a bad byte is one
+; U+FFFD (a symbol) by itself. eax = the lead byte
+ucls:
+    push r8
+    push r10
+    mov ecx, 2
+    mov r8d, 0x80               ; smallest code point this length may hold
+    mov r10d, 0x1f
+    cmp eax, 0xc0
+    jb .bad
+    cmp eax, 0xe0
+    jb .len
+    mov ecx, 3
+    mov r8d, 0x800
+    mov r10d, 0x0f
+    cmp eax, 0xf0
+    jb .len
+    mov ecx, 4
+    mov r8d, 0x10000
+    mov r10d, 0x07
+    cmp eax, 0xf8
+    jae .bad
+.len:
+    and eax, r10d
+    lea rdx, [rsi+rcx]
+    cmp rdx, r11
+    ja .bad
+    mov r10d, 1
+.cont:
+    movzx edx, byte [rsi+r10]
+    xor edx, 0x80
+    cmp edx, 0x40
+    jae .bad
+    shl eax, 6
+    or eax, edx
+    inc r10d
+    cmp r10d, ecx
+    jb .cont
+    cmp eax, r8d
+    jb .bad
+    cmp eax, 0x10ffff
+    ja .bad
+    ; last range starting at or below it
+    lea r8d, [rax*8+7]          ; key
+    push rcx
+    xor eax, eax                ; lo
+    mov ecx, UNI_N              ; hi
+    lea rdx, [uni_ranges]
+.find:
+    lea r10d, [rax+rcx]
+    shr r10d, 1
+    cmp r10d, eax
+    je .found
+    cmp [rdx+r10*4], r8d
+    ja .above
+    mov eax, r10d
+    jmp .find
+.above:
+    mov ecx, r10d
+    jmp .find
+.found:
+    mov eax, [rdx+rax*4]
+    and eax, 7
+    pop rcx
+    jmp .out
+.bad:
+    mov eax, C_P
+    mov ecx, 1
+.out:
+    pop r10
+    pop r8
+    ret
+
 ; rcx = start of a chunk, rdx = end of the text, r8 = most digits in a group
-; (2, or 3 to split numbers like llama.cpp does). rax = end of the chunk
+; (2, or 3 to split numbers like llama.cpp does), or 0 = all of llama-bpe.
+; rax = end of the chunk
 global pretok_next
 pretok_next:
     push rbx
@@ -103,6 +184,12 @@ pretok_next:
     mov rsi, rcx
     mov r11, rdx
     mov rdi, rcx
+    xor r9d, r9d
+    test r8d, r8d
+    jnz .old
+    mov r8d, 3
+    mov r9d, 1
+.old:
     call cls
     cmp eax, C_L
     je .letters
@@ -189,7 +276,7 @@ pretok_next:
 .sp:
     ; space or tab: in front of letters it joins them, a plain space also
     ; leads punctuation. anything else is the whitespace rules
-    lea rbx, [rsi+1]
+    lea rbx, [rsi+rcx]
     cmp rbx, r11
     jae .space
     mov rsi, rbx
@@ -238,21 +325,12 @@ pretok_next:
 .wloop:
     cmp rsi, r11
     jae .wend
-    movzx eax, byte [rsi]
-    cmp eax, 10
+    call cls
+    cmp eax, C_NL
     je .wnl
-    cmp eax, 13
-    je .wnl
-    cmp eax, ' '
-    je .wsp
-    cmp eax, 9
-    je .wsp
-    cmp eax, 11
-    je .wsp
-    cmp eax, 12
+    cmp eax, C_S
     jne .wend
-.wsp:
-    inc rsi
+    add rsi, rcx
     jmp .wloop
 .wnl:
     lea rbx, [rsi+1]
@@ -266,9 +344,16 @@ pretok_next:
 .nonl:
     cmp rsi, r11
     jae .ret_rsi
-    lea rax, [rsi-1]
+    lea rax, [rsi-1]            ; back to where the last one starts
+.back:
     cmp rax, rdi
-    ja .ret
+    jbe .ret_rsi
+    movzx edx, byte [rax]
+    and edx, 0xc0
+    cmp edx, 0x80
+    jne .ret
+    dec rax
+    jmp .back
 .ret_rsi:
     mov rax, rsi
 .ret:

@@ -3,7 +3,7 @@
 extern pretok_next, whash, memeq
 extern bpe_train
 extern tok_load, tok_encode, tok_encode_chunk, tok_decode, tok_bytes
-extern tok_nmerges, tok_hash, tok_cache_new
+extern tok_nmerges, tok_hash, tok_llama, tok_cache_new
 extern render_doc, render_conv
 
 VOCAB      equ 32768
@@ -27,7 +27,10 @@ TC_DIG3    equ 20               ; bit 0: numbers in groups of 3, the way llama.c
 TC_SIZE    equ 64
 
 ; tokenizer file: header, then u32 merges (a | b << 16), merge i makes token 256+i
+; the last char of the magic is the version. 1 = our own split (digits 1-2, simple
+; unicode), 2 = exactly llama.cpp's llama-bpe (see pretok.asm)
 TK_MAGIC     equ 'MNTOKZR1'
+TK_MAGIC2    equ 'MNTOKZR2'
 TKH_MAGIC    equ 0
 TKH_VOCAB    equ 8              ; u32
 TKH_NMERGES  equ 12             ; u32
@@ -59,4 +62,5 @@ BT_COUNTS  equ 48               ; -> u64 per merge, how often that pair occurred
 BT_DONE    equ 56               ; merges actually done
 BT_WORDS   equ 64               ; unique words seen
 BT_BAD     equ 72               ; verification problems, should be 0
-BT_SIZE    equ 80
+BT_LLAMA   equ 80               ; 1 = split the v2 way
+BT_SIZE    equ 88

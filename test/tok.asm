@@ -19,6 +19,7 @@ f_tok0   db "datasets\fineweb\shard_00000.tok", 0
 f_sdocs  db "datasets\smoltalk\test-00000-of-00001.docs", 0
 f_stok   db "datasets\smoltalk\test-00000-of-00001.tok", 0
 f_tokz   db "datasets\tokenizer.bin", 0
+f_tok2   db "datasets\tokenizer-v2.bin", 0
 s_the    db " the"
 s_bos    db "<|bos|>"
 
@@ -124,6 +125,18 @@ start:
     split3 "1234567", "123|456|7"
     split3 "x 12+345=9", "x| |12|+|345|=|9"
     split3 "4567.89", "456|7|.|89"
+
+    ; v2, the expected splits are llama.cpp's
+    mov dword [digs], 0
+    split "I'll pay $1234.50  ok", "I|'ll| pay| $|123|4|.|50| | ok"
+    split {"a", 0xc2, 0xa0, "b"}, {"a|", 0xc2, 0xa0, "b"}                  ; no-break space
+    split {"a", 0xe3, 0x80, 0x80, 0xe3, 0x80, 0x80, "b"}, {"a|", 0xe3, 0x80, 0x80, "|", 0xe3, 0x80, 0x80, "b"}
+    split {"a", 0xe2, 0x80, 0x83, 0xe2, 0x80, 0x83}, {"a|", 0xe2, 0x80, 0x83, 0xe2, 0x80, 0x83}
+    split {"x", 0xc2, 0xb2, "1"}, {"x|", 0xc2, 0xb2, "1"}                  ; superscript 2 is a number
+    split {"e", 0xcc, 0x81, "s"}, {"e|", 0xcc, 0x81, "s"}                  ; a combining mark isn't a letter
+    split {0xe4, 0xbd, 0xa0, 0xef, 0xbc, 0x8c, 0xe5, 0xa5, 0xbd}, {0xe4, 0xbd, 0xa0, "|", 0xef, 0xbc, 0x8c, 0xe5, 0xa5, 0xbd}
+    split {"a ", 0xff, "b ", 0xc3}, {"a| ", 0xff, "|b| ", 0xc3}             ; bad bytes are symbols
+    mov dword [digs], 2
 
     lea rcx, [f_docs0]
     call file_exists
@@ -538,6 +551,91 @@ start:
     cmp r13, 0
     check a, "and it changed some of them"
 .end:
+    lea rcx, [f_tok2]
+    call file_exists
+    test eax, eax
+    jz .fin
+    lea rcx, [f_docs1]
+    call file_exists
+    test eax, eax
+    jz .fin
+    say "v2 tokenizer", 13, 10
+    lea rcx, [f_tok2]
+    call tok_load
+    cmp qword [tok_llama], 1
+    check e, "loads as v2"
+    call tok_cache_new          ; new ones, the old caches hold v1 answers
+    mov [ctx1], rax
+    call tok_cache_new
+    mov [ctx2], rax
+    mov dword [rax+TC_NOCACHE], 1
+    lea rcx, [f_docs1]
+    call file_map
+    mov [d], rax
+    mov ecx, 1 << 24
+    call mem_alloc
+    mov [enc1], rax
+    mov ecx, 1 << 24
+    call mem_alloc
+    mov [enc2], rax
+    mov qword [bad], 0
+    xor r12d, r12d
+    xor r13d, r13d
+.r2:
+    cmp r12, ROUND
+    jae .r2done
+    mov rbx, [d]
+    mov rax, [rbx+DH_OFFS]
+    add rax, rbx
+    mov rsi, [rax+r12*8]
+    mov r14, [rax+r12*8+8]
+    sub r14, rsi
+    add rsi, [rbx+DH_TEXT]
+    add rsi, rbx
+    mov rcx, [ctx1]
+    mov rdx, rsi
+    mov r8, r14
+    mov r9, [enc1]
+    call tok_encode
+    mov r15, rax
+    mov rcx, [ctx2]
+    mov rdx, rsi
+    mov r8, r14
+    mov r9, [enc2]
+    call tok_encode
+    cmp rax, r15
+    jne .d2
+    push rsi
+    mov rsi, [enc1]
+    mov rdi, [enc2]
+    mov rcx, r15
+    repe cmpsw
+    pop rsi
+    je .s2
+.d2:
+    inc r13
+.s2:
+    mov rcx, [enc1]
+    mov rdx, r15
+    mov r8, [decb]
+    call tok_decode
+    cmp rax, r14
+    jne .b2
+    mov rdi, [decb]
+    mov rcx, r14
+    repe cmpsb
+    je .n2
+.b2:
+    inc qword [bad]
+.n2:
+    inc r12
+    jmp .r2
+.r2done:
+    test r13, r13
+    check z, "v2 cached encoder = uncached"
+    cmp qword [bad], 0
+    check e, "v2 decode(encode(doc)) == doc"
+.fin:
     jmp t_done
 
 ; rbx = BT struct to fill for the fast/naive comparison (r12 = docs)

@@ -14,16 +14,20 @@ CBITS    equ 16                 ; chunk cache slots per context
 CE_SIZE  equ 128                ; u64 hash, u8 len, u8 ntok, 6 pad, 48 bytes, 32 tokens
 CE_MAXB  equ 48
 CE_MAXT  equ 32
+WBITS    equ 17                 ; token bytes -> id (v2 only)
 PIECE    equ 65536              ; chunks longer than this get encoded in pieces
 
 section .rdata
 e_tok    db "not a tokenizer file (or a different vocab size)", 0
+e_dup    db "two merges make the same token, llama.cpp won't load that", 0
 specials db "<|bos|>", 0, "<|user|>", 0, "<|assistant|>", 0, "<|system|>", 0, "<|end|>", 0
 s_resv   db "<|reserved|>", 0
 
 section .bss
 alignb 8
-global tok_nmerges, tok_hash
+global tok_nmerges, tok_hash, tok_llama
+tok_llama resq 1                 ; 1 = a v2 tokenizer
+words    resq 1
 tok_nmerges resq 1
 tok_hash    resq 1
 merges   resq 1
@@ -47,9 +51,15 @@ tok_load:
     test rax, rax
     jz .fail
     mov rbx, rax
+    mov qword [tok_llama], 0
     mov rcx, TK_MAGIC
     cmp [rbx+TKH_MAGIC], rcx
+    je .magic
+    mov rcx, TK_MAGIC2
+    cmp [rbx+TKH_MAGIC], rcx
     jne .bad
+    mov qword [tok_llama], 1
+.magic:
     cmp dword [rbx+TKH_VOCAB], VOCAB
     jne .bad
     cmp dword [rbx+TKH_SPECIAL0], SPECIAL0
@@ -177,6 +187,10 @@ tok_load:
     mov rdx, rdi
     sub rdx, [tblob]
     mov [r13+VOCAB*4], edx
+    cmp qword [tok_llama], 0
+    je .ok
+    call word_table
+.ok:
     mov eax, 1
     jmp .ret
 .fail:
@@ -212,6 +226,83 @@ tok_bytes:
     mov edx, [r8+rcx*4+4]
     sub edx, eax
     add rax, [tblob]
+    ret
+
+; llama.cpp takes a chunk that is a token as a whole, whatever the merges would
+; have made of it. so v2 needs tokens looked up by their bytes. slots hold ids,
+; 0 = empty, single bytes aren't in it
+word_table:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    sub rsp, 40
+    mov ecx, (1 << WBITS) * 4
+    call mem_alloc
+    mov [words], rax
+    mov ebx, 256
+.t:
+    mov rax, [tok_nmerges]
+    add rax, 256
+    cmp rbx, rax
+    jae .done
+    mov ecx, ebx
+    call tok_bytes
+    mov rsi, rax
+    mov rdi, rdx
+    mov rcx, rax
+    call word_find
+    test eax, eax
+    jnz .dup
+    mov [r12], ebx
+    inc ebx
+    jmp .t
+.done:
+    add rsp, 40
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+.dup:
+    lea rcx, [e_dup]
+    call fatal
+
+; rcx = bytes, rdx = len (2+). eax = the token with exactly those bytes, or 0 and
+; r12 = the slot it would go in. touches rcx, rdx, r8-r11
+word_find:
+    push rsi
+    push rdi
+    mov rsi, rcx
+    mov rdi, rdx
+    call whash
+    shr rax, 64 - WBITS
+    mov r9, rax
+.p:
+    mov r12, [words]
+    lea r12, [r12+r9*4]
+    mov eax, [r12]
+    test eax, eax
+    jz .ret
+    mov r8, [toff]
+    mov r11d, [r8+rax*4]
+    mov edx, [r8+rax*4+4]
+    sub edx, r11d
+    cmp rdx, rdi
+    jne .next
+    add r11, [tblob]
+    mov r10, rsi
+    mov r8d, eax
+    call memeq
+    mov eax, r8d
+    je .ret
+.next:
+    inc r9d
+    and r9d, (1 << WBITS) - 1
+    jmp .p
+.ret:
+    pop rdi
+    pop rsi
     ret
 
 ; ecx = pair key a << 16 | b. eax = merge number, EMPTY if there's no such merge.
@@ -261,6 +352,21 @@ tok_encode_chunk:
     mov eax, 1
     jmp .ret
 .load:
+    cmp qword [tok_llama], 0
+    je .bytes
+    cmp r12, MAXWORD            ; no token is longer
+    ja .bytes
+    push r12
+    mov rcx, rsi
+    mov rdx, r12
+    call word_find
+    pop r12
+    test eax, eax
+    jz .bytes
+    mov [r13], ax
+    mov eax, 1
+    jmp .ret
+.bytes:
     xor ecx, ecx
 .l:
     movzx eax, byte [rsi+rcx]
@@ -380,9 +486,13 @@ tok_encode:
     jae .done
     mov rcx, rsi
     mov rdx, r12
+    xor r8d, r8d                ; v2 splits llama.cpp's way, dig3 or not
+    cmp qword [tok_llama], 0
+    jne .split
     mov r8d, [rbx+TC_DIG3]
     and r8d, 1
     add r8d, 2
+.split:
     call pretok_next
     mov r13, rax                ; end of this chunk
     mov r14, rax

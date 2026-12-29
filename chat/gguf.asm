@@ -3,9 +3,9 @@
 ; out like llama (rope on (2i, 2i+1) pairs, kv head = q head / group size, gate first in
 ; w13), so it goes in as arch "llama" with qkv and w13 cut into their parts. there's no
 ; output.weight: the embeddings are tied and llama.cpp falls back to token_embd.
-; the vocab is gpt2-style byte-level bpe. llama.cpp has no pre-tokenizer that splits
-; digits 1-2 at a time like ours, "llama-bpe" (1-3) is the closest, so numbers with 3+
-; digits get tokenized a bit differently than in training. everything else matches
+; the vocab is gpt2-style byte-level bpe, pre-tokenizer "llama-bpe". a v2 tokenizer
+; splits exactly like that. v1 doesn't (digits 1-2 at a time, simpler unicode), so its
+; models see numbers with 3+ digits and some symbols a bit differently than in training
 ; uses: chat\quant tokenizer\tok tokenizer\pretok
 default rel
 bits 64
