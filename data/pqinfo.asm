@@ -75,20 +75,17 @@ name:
 
 ; rcx = byte count, printed like 94.5M
 bytes:
-    sub rsp, 40
-    call print_count_
-    say "B"
-    add rsp, 40
-    ret
-
-; print_count via fmt_count
-print_count_:
     sub rsp, 72
     mov rdx, rcx
     lea rcx, [rsp+32]
     call fmt_count
+    cmp byte [rax-1], 'B'       ; fmt_count's B is billions, for bytes that's G
+    jne .b
+    mov byte [rax-1], 'G'
+.b:
+    mov byte [rax], 'B'
     lea rcx, [rsp+32]
-    mov rdx, rax
+    lea rdx, [rax+1]
     sub rdx, rcx
     call print
     add rsp, 72

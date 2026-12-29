@@ -65,6 +65,7 @@ s_www    db "www."
 e_usage  db "usage: chatpack out.tok in.tok [in.tok*N ...] [+in.tok ...] [~in.tok ...] [^in.tok ...] [ctx=1024] [seed=1] [maxreply=0] [noempty=0] [cut=0]", 0
 e_open   db "can't map ", 0
 e_chat   db "not a chat .tok file: ", 0
+e_short  db "shorter than its header says: ", 0
 e_hash   db "the inputs were made with different tokenizers", 0
 e_many   db "too many conversations", 0
 e_write  db "couldn't write the output", 0
@@ -303,11 +304,17 @@ gather:
     call fatal
 .mapped:
     mov rsi, rax
+    cmp rdx, TF_SIZE
+    jb .notchat
     mov rcx, TF_MAGIC_V
     cmp [rsi+TF_MAGIC], rcx
     jne .notchat
     test qword [rsi+TF_FLAGS], 1
     jz .notchat
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rsi+TF_NTOK], rdx
+    ja .short                   ; or the walk below runs off the mapping
     mov rax, [rsi+TF_HASH]
     cmp qword [hash], 0
     je .sethash
@@ -366,6 +373,11 @@ gather:
     ret
 .notchat:
     lea rcx, [e_chat]
+    call print_z
+    mov rcx, rbx
+    call fatal
+.short:
+    lea rcx, [e_short]
     call print_z
     mov rcx, rbx
     call fatal

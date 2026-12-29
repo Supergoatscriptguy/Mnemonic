@@ -19,6 +19,7 @@ for %%t in (gpuinfo gpubench) do (
 )
 call .\build.bat train\train >nul || (echo build failed: train& set BAD=1)
 call .\build.bat train\chatpack >nul || (echo build failed: chatpack& set BAD=1)
+call .\build.bat test\packtest >nul || (echo build failed: packtest& set BAD=1)
 call .\build.bat train\profile >nul || (echo build failed: profile& set BAD=1)
 call .\build.bat train\bench >nul || (echo build failed: bench& set BAD=1)
 call .\build.bat test\resume >nul || (echo build failed: resume& set BAD=1)
@@ -46,6 +47,8 @@ echo == data
 bin\data.exe || set BAD=1
 echo == tokenizer
 bin\tok.exe || set BAD=1
+echo == chatpack
+bin\packtest.exe || set BAD=1
 echo == gpu
 bin\gpu.exe || set BAD=1
 echo == mxfp8

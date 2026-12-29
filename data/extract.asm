@@ -403,6 +403,10 @@ print_count_b:
     mov rdx, rcx
     lea rcx, [rsp+32]
     call fmt_count
+    cmp byte [rax-1], 'B'       ; fmt_count's B is billions, for bytes that's G
+    jne .b
+    mov byte [rax-1], 'G'
+.b:
     mov byte [rax], 'B'
     inc rax
     lea rcx, [rsp+32]
