@@ -14,7 +14,7 @@ bits 64
 %include "tokenizer/tok.inc"
 %include "chat/model.inc"
 
-extern ExitProcess, GetActiveProcessorCount
+extern ExitProcess, GetActiveProcessorCount, con_cut
 
 MAXLINE equ 16384
 RESERVE equ 512                 ; room kept for a reply. 95% of the training ones are shorter
@@ -234,6 +234,10 @@ converse:
     call print
     say 13, 10
 .typed:
+    cmp dword [con_cut], 0
+    je .whole
+    say "  (that line is over 16K bytes, its end was not read)", 13, 10
+.whole:
     test rbx, rbx
     jz .turn
     cmp rbx, 4                  ; shorter, and the compares would see the last line's bytes
@@ -256,18 +260,7 @@ converse:
     lea r9, [rdi+2]
     call tok_encode
     lea r12, [rax+1]
-    lea rdi, [toks]
-    ; a line longer than half the context gets cut
-    mov rcx, [eng+EN_T]
-    shr rcx, 1
-    cmp r12, rcx
-    jbe .fits
-    mov r12, rcx
-.fits:
-    mov word [rdi+r12*2], TOK_END
-    mov word [rdi+r12*2+2], TOK_ASSIST
-    add r12, 2                  ; tokens to feed
-    ; room for them and a reply? if not, the oldest exchanges go
+    ; the room a reply gets
     mov rax, [maxgen]
     mov ebx, RESERVE
     cmp rax, rbx
@@ -277,6 +270,42 @@ converse:
     cmp rax, rbx
     cmovb rbx, rax
     inc rbx                     ; and its <|end|>
+    ; a message is capped so that its exchange is still there next turn: T less the
+    ; reply's room, T/8 for what it usually says, T/16 for the follow-up and 9 (<|bos|>,
+    ; the turn markers of both, both ends). that's 1143 tokens at 2048, 567 at 1024.
+    ; older exchanges give way to it (trim). over that the middle goes, what's asked is
+    ; usually at the start or the end. (r12 and rsi count <|user|> too)
+    mov rsi, [eng+EN_T]
+    mov rax, rsi
+    shr rax, 3
+    sub rsi, rax
+    shr rax, 1
+    sub rsi, rax
+    sub rsi, rbx
+    sub rsi, 7
+    cmp r12, rsi
+    jbe .fits
+    say "  (that message is too long, "
+    mov rcx, r12
+    sub rcx, rsi
+    call print_dec
+    say " tokens were dropped from its middle)", 13, 10
+    mov rax, rsi
+    shr rax, 1                  ; kept from the start
+    mov rcx, rsi
+    sub rcx, rax                ; and from the end
+    lea rdx, [toks]
+    lea rdi, [rdx+rax*2]
+    sub r12, rcx
+    lea rsi, [rdx+r12*2]
+    lea r12, [rax+rcx]
+    rep movsw
+.fits:
+    lea rdi, [toks]
+    mov word [rdi+r12*2], TOK_END
+    mov word [rdi+r12*2+2], TOK_ASSIST
+    add r12, 2                  ; tokens to feed
+    ; room for them and a reply? if not, the oldest exchanges go
     add rbx, r12
     mov rax, [nhist]
     cmp rax, 1

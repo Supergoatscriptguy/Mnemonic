@@ -19,6 +19,8 @@ oldcp    resd 1
 written  resd 1
 global con_intty
 con_intty resd 1                ; stdin is a console
+global con_cut
+con_cut  resd 1                 ; the last line didn't fit and lost its end
 con_in   resq 1
 global fatal_fn
 fatal_fn resq 1                 ; fn(message, error), for a program that has no console
@@ -230,6 +232,7 @@ con_readline:
     push rdi
     push r12
     sub rsp, 72
+    mov dword [con_cut], 0
     mov rsi, rcx
     mov r12, rdx
     call con_stdin
@@ -269,6 +272,12 @@ con_readline:
     mov eax, [rsp+64]
     test eax, eax
     jz .half
+    cmp word [wdrop], 13        ; only the line break left over is no loss
+    je .crlf
+    cmp word [wdrop], 10
+    je .crlf
+    mov dword [con_cut], 1
+.crlf:
     lea rcx, [wdrop]
     cmp word [rcx+rax*2-2], 10
     jne .drain
@@ -283,6 +292,50 @@ con_readline:
     jne .conv
     dec edi
 .conv:
+    ; how many units fit the caller's buffer as utf-8. a surrogate pair is 4 bytes and
+    ; stays together
+    lea r9, [wline]
+    xor ecx, ecx                ; units
+    xor eax, eax                ; bytes
+.fit:
+    cmp ecx, edi
+    jae .fitted
+    movzx edx, word [r9+rcx*2]
+    mov r8d, 1
+    mov r10d, 1                 ; units in this character
+    cmp edx, 0x80
+    jb .add
+    inc r8d
+    cmp edx, 0x800
+    jb .add
+    inc r8d
+    and edx, 0xfc00
+    cmp edx, 0xd800
+    jne .add
+    lea edx, [rcx+1]
+    cmp edx, edi
+    jae .add
+    movzx edx, word [r9+rdx*2]
+    and edx, 0xfc00
+    cmp edx, 0xdc00
+    jne .add                    ; half a pair turns into U+FFFD, 3 bytes
+    inc r8d
+    inc r10d
+.add:
+    add rax, r8
+    cmp rax, r12
+    ja .over
+    add ecx, r10d
+    jmp .fit
+.over:
+    cmp word [r9+rcx*2], 13     ; only the line break didn't fit
+    je .short
+    cmp word [r9+rcx*2], 10     ; the CR just fit, only the LF is left
+    je .short
+    mov dword [con_cut], 1
+.short:
+    mov edi, ecx
+.fitted:
     mov ecx, 65001              ; CP_UTF8
     xor edx, edx
     lea r8, [wline]
@@ -293,23 +346,13 @@ con_readline:
     mov qword [rsp+56], 0
     call WideCharToMultiByte
     mov ebx, eax                ; an int: the top half of rax isn't promised
-    test ebx, ebx
-    jnz .trim
-    ; it didn't fit (a unit can take 3 bytes): again with as many as surely do
-    mov rax, r12
-    xor edx, edx
-    mov ecx, 3
-    div rcx
-    cmp rax, rdi
-    jae .trim                   ; that was already all of them
-    mov edi, eax
-    jmp .half
+    jmp .trim
 .bytes:
     ; a byte at a time until the newline (it's only for piped input)
     xor ebx, ebx
 .b:
     cmp rbx, r12
-    jae .trim
+    jae .long
     mov rcx, [con_in]
     lea rdx, [rsi+rbx]
     mov r8d, 1
@@ -324,12 +367,31 @@ con_readline:
     je .nl
     inc rbx
     jmp .b
+.long:
+    ; the same for a pipe: the rest of the line isn't a line of its own
+    mov rcx, [con_in]
+    lea rdx, [wdrop]
+    mov r8d, 1
+    lea r9, [rsp+64]
+    mov qword [rsp+32], 0
+    call ReadFile
+    test eax, eax
+    jz .bom
+    cmp dword [rsp+64], 0
+    je .bom
+    cmp byte [wdrop], 10
+    je .bom
+    cmp byte [wdrop], 13
+    je .long
+    mov dword [con_cut], 1
+    jmp .long
 .end:
     test rbx, rbx
     jz .eof
     jmp .trim
 .nl:
     inc rbx
+.bom:
     ; powershell puts a byte order mark in front of what it pipes
     cmp rbx, 3
     jb .trim
