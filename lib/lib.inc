@@ -9,7 +9,7 @@ extern parse_int, parse_float, utf8_ok
 ; cpu.asm
 extern cpu_detect, cpu_feat, cpu_brand
 ; mem.asm
-extern mem_alloc, mem_free, arena_init, arena_alloc, arena_reset
+extern mem_alloc, mem_try, mem_free, arena_init, arena_alloc, arena_reset
 ; file.asm
 extern file_open, file_create, file_append, file_read, file_write, file_size, file_flush, file_close
 extern file_read_all, file_map, file_unmap, file_replace, file_copy, file_delete, file_exists, make_dir, file_find

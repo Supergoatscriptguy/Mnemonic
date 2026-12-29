@@ -2,10 +2,13 @@
 ; key or a click keeps the best one, and what you keep goes in out= right away.
 ;   bin\pickgui [model=models\mnemonic-755m-q8.mnm] [out=datasets\chat\picks.txt]
 ;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
-;       [helper=lfm3:1.7b-q8_0] [helper_port=11434] [helper_gpu=1]
+;       [helper=huihui_ai/gemma-4-abliterated:12b] [helper_port=11434] [helper_gpu=1]
+;       [questions=datasets\chat\questions.docs]
 ;   bin\pickgui script=x.txt ...       nothing on the screen, see "script=" at the end
 ; enter sends, shift+enter is a new line, 1..n keeps a reply, 0 = none of them, esc
 ; stops, ctrl+n is a new chat. /reset and /quit work too
+; ctrl+r asks a random question, one that somebody else opened a chat with (see quest.asm).
+; it gets a new chat too. a message that still has its replies on the screen is dropped then
 ; when none is good twice, a better model in ollama (the helper) writes the replies, with
 ; data\pick\helper.txt for instructions. h asks it right away, helper=none does without,
 ; helper_gpu=0 keeps it on the cpu. w is for writing the reply yourself. who wrote what
@@ -13,7 +16,7 @@
 ; the model runs on a thread of its own. it has the session (live.asm) while state is
 ; S_LOAD, S_GEN or S_SAVE, the window only touches it in the other ones, and in S_GEN when
 ; it's the helper that's writing. that has its own threads, see help.asm
-; uses: chat\live chat\help chat\paint chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\ollama data\json
+; uses: chat\live chat\help chat\quest chat\paint chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\ollama data\json
 ; libs: user32.lib gdi32.lib dwmapi.lib winhttp.lib
 ; subsystem: windows
 default rel
@@ -22,6 +25,7 @@ bits 64
 %include "chat/model.inc"
 %include "chat/live.inc"
 %include "chat/help.inc"
+%include "chat/quest.inc"
 %include "chat/paint.inc"
 %include "data/ollama.inc"
 
@@ -33,7 +37,7 @@ extern GetMessageW, TranslateMessage, DispatchMessageW, PostMessageW, SendMessag
 extern PostQuitMessage, DestroyWindow, ShowWindow, SetWindowPos
 extern GetClientRect, InvalidateRect
 extern BeginPaint, EndPaint, GetDC, ReleaseDC, HideCaret, ShowCaret
-extern SetTimer, KillTimer, SetFocus, GetFocus, GetKeyState
+extern SetTimer, KillTimer, SetFocus, GetFocus, GetKeyState, SetKeyboardState
 extern SetCapture, ReleaseCapture, TrackMouseEvent, LoadCursorW, SetCursor
 extern SetWindowTextW, GetWindowTextW, GetWindowTextLengthW, MessageBoxW
 extern SetProcessDpiAwarenessContext, GetDpiForSystem, GetDpiForWindow
@@ -92,6 +96,7 @@ H_BAR   equ 14
 H_HELP  equ 15
 H_WRITE equ 16
 H_BACK  equ 17
+H_RAND  equ 18
 
 ; a message on the screen
 IT_KIND  equ 0                  ; u32
@@ -148,7 +153,7 @@ k_out    db "out", 0
 k_script db "script", 0
 d_model  db "models\mnemonic-755m-q8.mnm", 0
 d_out    db "datasets\chat\picks.txt", 0
-d_help   db "lfm3:1.7b-q8_0", 0
+d_help   db "huihui_ai/gemma-4-abliterated:12b", 0
 s_nohelp db "none", 0
 f_tok    db "datasets\tokenizer.bin", 0
 e_nomod  db "can't find the model", 0
@@ -186,22 +191,30 @@ closing  resd 1
 dying    resd 1
 stopping resd 1
 wantnew  resd 1                 ; a new chat as soon as the model thread lets go
-sendwait resd 1                 ; enter was pressed too early
+sendwait resd 1                 ; enter was pressed too early. 2 = or a random question comes next
 eatkey   resd 1
 wcur     resd 1                 ; the reply being written
 reading  resd 1                 ; still on the prompt
 tries    resd 1
 pick     resd 1                 ; the slot of the one being kept
-base     resd 1                 ; the slot of the first one on the screen, 0 or n (the helper's)
+base     resd 1                 ; the slot of the first one on the screen, 0 or n or 2n (the helper's)
+ncards   resd 1                 ; and how many. less than n if the helper didn't get them all done
 ; the helper
 helping  resd 1                 ; it's the one writing, in S_GEN
 auto     resd 1                 ; because none was good twice, not with the button
 asked    resd 1                 ; that was so for this message already, the next 0 drops it
 hadbase  resd 1                 ; what was on the screen before
+hadcards resd 1
+hadscr   resd 1
+hadfoll  resd 1
 jobid    resd 1                 ; the round we're waiting for, 0 = none
 alignb 8
 job      resq 1
 whelp    resw 300               ; its name
+; the random question that's next
+quest    resq 1
+questn   resq 1
+draft    resw EDITMAX + 8       ; what I was typing before it, that goes back in the box later
 ; a line or two above the message box when something didn't work, until the next thing happens
 toastln  resq TOASTLN
 toastnl  resd 1
@@ -254,9 +267,13 @@ viewt    resd 1                 ; the chat's part of the window
 viewb    resd 1
 toasty   resd 1
 boxy     resd 1
-backw    resd 1                 ; room for the back button in the box
+backw    resd 1                 ; room for a button in the box, back or the random question's
 boxh     resd 1
 staty    resd 1
+rows     resd 1                 ; of buttons when there are replies, 2 if it's really narrow
+alignb 8
+bnames   resq 1                 ; what's on them, b_long or b_short
+rname    resq 1                 ; and on the one in the message box
 cardsy   resd 1
 total    resd 1                 ; the chat's height
 scroll   resd 1
@@ -1332,6 +1349,7 @@ wndproc:
 ; the keyboard
 .key:
     mov ecx, r12d
+    mov edx, r13d
     call hotkey
     jmp .zero
 .char:
@@ -1349,7 +1367,7 @@ wndproc:
     cmp eax, 'w'
     je .letter
     lea ecx, [r12-'0']
-    cmp rcx, [ncand]
+    cmp ecx, [ncards]
     ja .zero
 .letter:
     mov dword [eatkey], 1
@@ -1498,14 +1516,13 @@ editproc:
 .key:
     cmp r12d, 13
     jne .other
-    mov ecx, 0x10               ; shift
-    call GetKeyState
-    test ax, ax
+    call shifted
     js .def
     call send
     jmp .zero
 .other:
     mov ecx, r12d
+    mov edx, r13d
     call hotkey
     test eax, eax
     jnz .zero
@@ -1519,17 +1536,17 @@ editproc:
     jne .zero
     cmp r12d, 13
     jne .ctl
-    mov ecx, 0x10
-    call GetKeyState
-    test ax, ax
+    call shifted
     js .def
     jmp .zero
 .ctl:
     cmp r12d, 1                 ; ctrl+a
     je .all
-    cmp r12d, 10                ; ctrl+enter, ctrl+n and esc have done their thing
+    cmp r12d, 10                ; ctrl+enter, ctrl+n, ctrl+r and esc have done their thing
     je .zero
     cmp r12d, 14
+    je .zero
+    cmp r12d, 18
     je .zero
     cmp r12d, 27
     je .zero
@@ -1589,6 +1606,19 @@ editproc:
     call ShowCaret
     jmp .zero
 
+; js = shift is down. a script types without it, whatever I'm holding down in the meantime
+shifted:
+    sub rsp, 40
+    xor eax, eax
+    cmp dword [hidden], 0
+    jne .got
+    mov ecx, 0x10
+    call GetKeyState
+.got:
+    test ax, ax
+    lea rsp, [rsp+40]
+    ret
+
 ; rcx = the message box's dc. what it says when it's empty
 cue:
     push rbx
@@ -1624,17 +1654,19 @@ cue:
     pop rbx
     ret
 
-; ecx = key going down, one that works everywhere. eax = 1 if it was one
+; ecx = key going down, one that works everywhere, edx = its lparam. eax = 1 if it was one
 hotkey:
     push rbx
     sub rsp, 32
-    mov ebx, ecx
+    mov ebx, edx
     cmp ecx, 27
     je .esc
     cmp ecx, 0x21               ; page up, down
     je .up
     cmp ecx, 0x22
     je .down
+    cmp ecx, 'R'
+    je .rand
     cmp ecx, 'N'
     jne .no
     mov ecx, 0x11               ; ctrl
@@ -1642,6 +1674,15 @@ hotkey:
     test ax, ax
     jns .no
     call new_chat
+    jmp .yes
+.rand:
+    mov ecx, 0x11
+    call GetKeyState
+    test ax, ax
+    jns .no
+    bt ebx, 30                  ; still held, that would skip one after the other
+    jc .yes
+    call random
     jmp .yes
 .esc:
     cmp dword [state], S_OWN
@@ -1813,6 +1854,8 @@ press:
     je write
     cmp ecx, H_BACK
     je back
+    cmp ecx, H_RAND
+    je random
     cmp ecx, H_HELP
     jne .reply
     xor ecx, ecx
@@ -1913,11 +1956,27 @@ cards_shown:
 .yes:
     ret
 
-; empties the message box
+; empties the message box. what I was typing before a random question comes back
 clear_box:
+    sub rsp, 40
+    lea rdx, [draft]
+    call fill_box
+    mov word [draft], 0
+    add rsp, 40
+    ret
+
+; rdx = utf-16 for the message box, the cursor goes after it
+fill_box:
+    sub rsp, 40
     mov rcx, [edit]
-    lea rdx, [w_none]
-    jmp SetWindowTextW
+    call SetWindowTextW
+    mov rcx, [edit]
+    mov edx, 0xb1               ; EM_SETSEL
+    mov r8d, EDITMAX * 2
+    mov r9d, EDITMAX * 2
+    call SendMessageW
+    add rsp, 40
+    ret
 
 ; what's in the message box: utf-16 in wbuf2 without empty lines after it, utf-8 in u8buf.
 ; edx = units, eax = bytes, 0 if it's nothing but spaces
@@ -2028,18 +2087,8 @@ send:
     cmp dword [line], '/res'
     je .new
 .say:
-    call drop_temp
-    mov ecx, I_ME
-    lea rdx, [wbuf2]
-    mov r8d, ebx
-    call add_item
-    mov dword [reading], 1
-    mov dword [tries], 0
-    mov dword [asked], 0
-    mov dword [stopping], 0
-    mov dword [stop_flag], 0
-    mov ecx, C_SAY
-    call round
+    mov ecx, ebx
+    call post
 .out:
     add rsp, 32
     pop rdi
@@ -2056,6 +2105,174 @@ send:
     xor r9d, r9d
     call PostMessageW
     jmp .out
+
+; what's in line goes to the model, ecx units of wbuf2 are the same for the screen
+post:
+    push rbx
+    sub rsp, 32
+    mov ebx, ecx
+    call drop_temp
+    mov ecx, I_ME
+    lea rdx, [wbuf2]
+    mov r8d, ebx
+    call add_item
+    mov dword [reading], 1
+    mov dword [tries], 0
+    mov dword [asked], 0
+    mov dword [stopping], 0
+    mov dword [stop_flag], 0
+    mov ecx, C_SAY
+    call round
+    add rsp, 32
+    pop rbx
+    ret
+
+; asks a question I didn't have to think of. a message that has its replies on the screen,
+; or is getting them, makes room for it
+random:
+    push rbx
+    sub rsp, 32
+    cmp dword [sendwait], 2     ; there's one on its way
+    je .out
+    cmp dword [state], S_OWN
+    jne .get
+    mov rcx, [edit]
+    call GetWindowTextLengthW
+    test eax, eax
+    jnz .busy
+.get:
+    call quest_next
+    test rax, rax
+    jz .none
+    mov [quest], rax
+    mov [questn], rdx
+    mov ebx, [ncards]
+    mov eax, [state]
+    cmp eax, S_IDLE
+    je .now
+    cmp eax, S_PICK
+    je .skip
+    cmp eax, S_OWN
+    je .skip
+    cmp eax, S_GEN
+    jne .wait
+    cmp dword [helping], 0
+    je .stop
+    call let_go
+    mov ebx, [hadcards]
+    cmp dword [auto], 0         ; those count already
+    je .skip
+    xor ebx, ebx
+.skip:
+    add [rejected], rbx
+    call live_drop
+    call clear_box
+    dec dword [nitems]
+    mov dword [wrapcol], 0
+.now:
+    call pose
+.out:
+    add rsp, 32
+    pop rbx
+    ret
+.stop:
+    call stop
+.wait:                          ; as soon as the model's thread is done with what it's at
+    mov dword [sendwait], 2
+    jmp .out
+.busy:
+    push rdi
+    sub rsp, 40
+    lea rdi, [toast]
+    wput "Finish your reply first, or press Esc to go back to the others."
+    call toasted
+    add rsp, 40
+    pop rdi
+    jmp .out
+.none:
+    mov ecx, edx
+    call no_quest
+    jmp .out
+
+; the random question that's waiting goes to the model. it has nothing to do with what we
+; talked about so far, so that's a new chat. (after a reply that was cut off it wouldn't get
+; saved in the old one either)
+pose:
+    push rsi
+    push rdi
+    sub rsp, 40
+    cmp dword [nexch], 0
+    je .ask
+    mov dword [state], S_IDLE   ; the message with the replies is gone already
+    call new_chat
+.ask:
+    mov rcx, [edit]
+    lea rdx, [draft]
+    mov r8d, EDITMAX + 1
+    call GetWindowTextW
+    mov rcx, [edit]
+    lea rdx, [w_none]
+    call SetWindowTextW
+    mov rsi, [quest]
+    mov rcx, [questn]
+    mov [linelen], rcx
+    lea rdi, [line]
+    rep movsb
+    lea rcx, [line]
+    mov rdx, [linelen]
+    lea r8, [wbuf2]
+    mov r9d, EDITMAX
+    call to_wide
+    mov ecx, eax
+    call post
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+; ecx = QE_, why there's no question
+no_quest:
+    push rbx
+    push rdi
+    sub rsp, 40
+    mov ebx, ecx
+    lea rdi, [toast]
+    cmp ebx, QE_FILE
+    je .file
+    cmp ebx, QE_MEM
+    je .mem
+    cmp ebx, QE_DOCS
+    je .docs
+    wput "There's no question left that works for a chat in "
+    call .path
+    wput "."
+    jmp .say
+.file:
+    wput "Can't read "
+    call .path
+    wput ", that's where the random questions come from. chat\quest.asm says how to make it."
+    jmp .say
+.mem:
+    wput "There isn't enough memory for the list of questions."
+    jmp .say
+.docs:
+    wput "There are no chats in "
+    call .path
+    wput ", it has to be a .docs file from bin\extract or bin\chatdocs."
+.say:
+    call toasted
+    add rsp, 40
+    pop rdi
+    pop rbx
+    ret
+.path:
+    sub rsp, 40
+    mov rcx, [quest_path]
+    mov rdx, rdi
+    call widen
+    lea rdi, [rdi+rax*2-2]      ; (it counts the 0)
+    add rsp, 40
+    ret
 
 ; ecx = C_SAY or C_AGAIN. new replies start coming
 round:
@@ -2076,6 +2293,8 @@ round:
     mov [speed], rax
     mov [wcur], eax
     mov [base], eax
+    mov eax, [ncand]
+    mov [ncards], eax
     call fresh
     mov dword [state], S_GEN
     mov dword [follow], 1
@@ -2109,7 +2328,17 @@ tick:
     cmp dword [state], S_GEN
     jne .out
     cmp dword [helping], 0
-    jne .show                   ; only the seconds
+    je .count
+    mov rcx, [t_round]
+    call time_since
+    cvttsd2si eax, xmm0
+    cmp eax, PATIENCE
+    jb .show                    ; only the seconds
+    mov rax, [job]
+    mov dword [rax+J_ERR], OE_TIME
+    call failed
+    jmp .out
+.count:
     call count
 .show:
     call redo
@@ -2159,22 +2388,45 @@ stop:
 
 ; ecx = 1 if it's because none was good. it writes n replies to what's on the screen
 ask:
+    push rbx
+    push rdi
     sub rsp, 40
+    mov ebx, ecx
     cmp dword [state], S_PICK
     jne .out
     cmp qword [help_name], 0
     je .out
-    mov [auto], ecx
-    or [asked], ecx
-    mov eax, [base]
-    mov [hadbase], eax
-    mov eax, [ncand]
-    mov [base], eax
+    or [asked], ebx
     mov rcx, [hwnd]
     call help_ask
+    test rax, rax
+    jz .nomem
     mov [job], rax
     mov eax, [rax+J_ID]
     mov [jobid], eax
+    mov [auto], ebx
+    test ebx, ebx
+    jz .had
+    mov eax, [ncards]
+    add [rejected], rax
+.had:
+    mov eax, [base]
+    mov [hadbase], eax
+    mov eax, [ncards]
+    mov [hadcards], eax
+    mov eax, [scroll]
+    mov [hadscr], eax
+    mov eax, [follow]
+    mov [hadfoll], eax
+    ; it has two sets of slots, so its replies from the last time are still there if
+    ; nothing comes of this one
+    mov eax, [ncand]
+    mov [ncards], eax
+    cmp [base], eax
+    jne .set
+    add eax, eax
+.set:
+    mov [base], eax
     mov dword [helping], 1
     xor eax, eax
     mov [wcur], eax
@@ -2193,7 +2445,17 @@ ask:
     call show_box
 .out:
     add rsp, 40
+    pop rdi
+    pop rbx
     ret
+.nomem:
+    lea rdi, [toast]
+    wput "There isn't enough memory to ask "
+    lea rdx, [whelp]
+    call wwide
+    wput "."
+    call toasted
+    jmp .out
 
 ; it's done, or we're not waiting for it any more
 let_go:
@@ -2211,19 +2473,29 @@ let_go:
     add rsp, 40
     ret
 
-; back to what was there before the helper got asked
+; I stopped the helper
 unhelp:
     sub rsp, 40
     call let_go
-    mov eax, [hadbase]
-    mov [base], eax
-    cmp dword [auto], 0
-    je .shown
-    mov rax, [ncand]            ; they're up for picking again
-    sub [rejected], rax
-.shown:
+    call as_before
     call choose
     add rsp, 40
+    ret
+
+; back to what was there before the helper got asked
+as_before:
+    mov eax, [hadbase]
+    mov [base], eax
+    mov eax, [hadscr]
+    mov [scroll], eax
+    mov eax, [hadfoll]
+    mov [follow], eax
+    mov eax, [hadcards]
+    mov [ncards], eax
+    cmp dword [auto], 0
+    je .shown
+    sub [rejected], rax         ; they're up for picking again
+.shown:
     ret
 
 ; the replies are all there, which one?
@@ -2251,7 +2523,7 @@ helped:
     imul rdx, rbx, REPMAX
     add rdx, [rsi+J_OUT]
     mov r8, [rsi+J_LEN+rbx*8]
-    mov edi, [ncand]
+    mov edi, [base]
     add edi, ebx                ; its slot
     mov ecx, edi
     call live_put
@@ -2264,6 +2536,8 @@ helped:
     mov qword [rax+rbx*8], -1
     inc ebx
     mov [wcur], ebx
+    call time_now
+    mov [t_round], rax
     call redo
     call whens
     cmp rbx, [ncand]
@@ -2272,26 +2546,47 @@ helped:
     call choose
     jmp .out
 .failed:
-    lea rdi, [toast]
-    call why
-    call let_go
-    mov eax, [hadbase]
-    mov [base], eax
-    cmp dword [auto], 0
-    jne .drop
-    call choose
-    call toasted
-    jmp .out
-.drop:
-    wput " That message is dropped, say something else."
-    mov word [rdi], 0
-    lea rdx, [toast]
-    call drop_it
+    call failed
 .out:
     add rsp, 32
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; the helper won't get this one done, J_ERR is why. the replies that it did get done are
+; good, unless it was asked again: then the ones from before come back, all of them
+failed:
+    push rsi
+    push rdi
+    sub rsp, 40
+    mov rsi, [job]
+    lea rdi, [toast]
+    call why
+    call let_go
+    mov eax, [wcur]
+    cmp dword [hadbase], 0
+    jne .again
+    test eax, eax
+    jz .none
+    mov [ncards], eax
+    wput " This is as far as it got."
+    jmp .pick
+.again:
+    wput " These are the ones from before."
+    jmp .back
+.none:
+    cmp dword [auto], 0
+    je .back
+    wput " You can still keep one of these, or write it yourself."
+.back:
+    call as_before
+.pick:
+    call choose
+    call toasted
+    add rsp, 40
+    pop rdi
+    pop rsi
     ret
 
 ; rsi = a round that failed. what went wrong, at rdi
@@ -2306,6 +2601,10 @@ why:
     je .bad
     cmp eax, HE_FILE
     je .file
+    cmp eax, HE_EMPTY
+    je .empty
+    cmp eax, HE_MEM
+    je .mem
     wput "Can't reach "
     lea rdx, [whelp]
     call wwide
@@ -2320,7 +2619,21 @@ why:
 .slow:
     lea rdx, [whelp]
     call wwide
-    wput " took too long."
+    wput " took more than "
+    mov edx, PATIENCE
+    call wdec
+    wput " seconds."
+    jmp .out
+.empty:
+    lea rdx, [whelp]
+    call wwide
+    wput " sent an empty reply."
+    jmp .out
+.mem:
+    wput "There isn't enough memory to ask "
+    lea rdx, [whelp]
+    call wwide
+    wput "."
     jmp .out
 .bad:
     wput "Can't make sense of what Ollama sent back."
@@ -2385,8 +2698,11 @@ own:
     call strip
     mov rsi, rax
     mov rdi, rdx
-    mov ebx, [ncand]
-    add ebx, ebx                ; its slot
+    mov rcx, rax
+    call blank                  ; (rcx and rdx are strip's)
+    test eax, eax
+    jnz .out
+    imul ebx, [ncand], 3        ; its slot
     mov ecx, ebx
     mov rdx, rsi
     mov r8, rdi
@@ -2497,9 +2813,14 @@ finished:
     mov dword [state], S_IDLE
     cmp dword [wantnew], 0
     jne .idle
+    cmp dword [sendwait], 2
+    je .gone
     call put_back
+.gone:
     dec dword [nitems]
     mov dword [wrapcol], 0
+    cmp dword [sendwait], 2
+    je .idle
     wstr rdx, "Stopped. Your message is back in the box."
     test eax, eax
     jnz .note
@@ -2543,14 +2864,8 @@ put_back:
     dec ecx
     jnz .c
     mov word [rdi], 0
-    mov rcx, [edit]
     lea rdx, [wbuf]
-    call SetWindowTextW
-    mov rcx, [edit]
-    mov edx, 0xb1
-    mov r8d, EDITMAX * 2
-    mov r9d, EDITMAX * 2
-    call SendMessageW
+    call fill_box
     mov eax, 1
     jmp .out
 .full:
@@ -2573,8 +2888,12 @@ idle:
     call hover
     xor eax, eax
     xchg eax, [sendwait]
-    test eax, eax
-    jz .step
+    cmp eax, 1
+    jb .step
+    je .send
+    call pose
+    jmp .out
+.send:
     call send
     cmp dword [state], S_IDLE
     jne .out
@@ -2590,9 +2909,13 @@ keep:
     sub rsp, 32
     cmp dword [state], S_PICK
     jne .out
-    cmp rcx, [ncand]
+    cmp ecx, [ncards]
     jae .out
     mov ebx, ecx
+    add ecx, [base]
+    call live_empty
+    test eax, eax
+    jnz .empty
     call clear_box
     mov ecx, [base]
     mov edx, I_MODEL
@@ -2604,16 +2927,23 @@ keep:
     mov r8, [rax+rbx*8]
     lea rax, [runits]
     mov r9d, [rax+rbx*4]
-    test r9d, r9d
-    jnz .text
-    wstr r8, "(empty)"
-    mov r9d, 7
-.text:
     call keep_slot
 .out:
     add rsp, 32
     pop rbx
     ret
+.empty:
+    push rdi
+    sub rsp, 40
+    lea rdi, [toast]
+    wput "Reply "
+    lea edx, [rbx+1]
+    call wdec
+    wput " is empty, there's nothing to keep."
+    call toasted
+    add rsp, 40
+    pop rdi
+    jmp .out
 
 ; ecx = its slot, edx = I_*, r8 = the text for the screen, r9d = units
 keep_slot:
@@ -2695,8 +3025,6 @@ none:
     call zero
     test eax, eax
     jz .again
-    mov rcx, [ncand]
-    add [rejected], rcx
     mov ecx, 1
     cmp eax, ecx
     jne .drop
@@ -2709,6 +3037,8 @@ none:
     call round
     jmp .out
 .drop:
+    mov ecx, [ncards]
+    add [rejected], rcx
     wstr rdx, "None of them twice, so that message is dropped. Say something else."
     cmp dword [base], 0
     je .say
@@ -3106,6 +3436,11 @@ layout:
     jne .bar
     xor ebx, ebx
 .ch:
+    mov ecx, [base]
+    add ecx, ebx
+    call live_empty
+    test eax, eax
+    jnz .nohit
     lea ecx, [rbx+1]
     lea rax, [rx]
     mov edx, [rax+rbx*4]
@@ -3118,8 +3453,9 @@ layout:
     lea rax, [rh]
     mov r10d, [rax+rbx*4]
     call hit
+.nohit:
     inc ebx
-    cmp rbx, [ncand]
+    cmp ebx, [ncards]
     jb .ch
 .bar:
     cmp dword [maxscr], 0
@@ -3208,8 +3544,8 @@ wrap_item:
     pop rbx
     ret
 
-; the message box, as high as its text. in the other states its place is a bar with a
-; button, the same height as one line
+; the message box, as high as its text. in the other states its place is a bar with
+; buttons, the same height as one line if they fit
 lay_box:
     push rbx
     push rsi
@@ -3220,11 +3556,26 @@ lay_box:
     mov dword [backw], 0
     call box_shown
     test eax, eax
-    jz .place
+    jz .bar
     cmp dword [state], S_OWN
-    jne .edit
+    jne .rand
     lea rcx, [s_back]
     lea rdx, [s_esc]
+    jmp .in
+.rand:
+    ; the random question's makes room when I type
+    mov rcx, [edit]
+    call GetWindowTextLengthW
+    test eax, eax
+    jnz .edit
+    lea rcx, [s_rand]
+    lea rax, [s_rand2]
+    px edx, 560
+    cmp [colw], edx
+    cmovl rcx, rax
+    mov [rname], rcx
+    lea rdx, [s_ctrlr]
+.in:
     call button_w
     px ecx, 8
     add eax, ecx
@@ -3313,6 +3664,24 @@ lay_box:
     xor r9d, r9d
     call SendMessageW
     jmp .done
+.bar:
+    ; long names on the buttons, short ones, or two rows of them
+    mov dword [rows], 1
+    cmp dword [state], S_PICK
+    jne .place
+    lea rsi, [b_long]
+    px edi, 230                 ; for what it says next to them
+    call .fits
+    jle .names
+    lea rsi, [b_short]
+    px edi, 130
+    call .fits
+    jle .names
+    inc dword [rows]
+    px eax, 42
+    add [boxh], eax
+.names:
+    mov [bnames], rsi
 .place:
     call .y
 .done:
@@ -3325,6 +3694,13 @@ lay_box:
     mov eax, [staty]
     sub eax, [boxh]
     mov [boxy], eax
+    ret
+.fits:
+    sub rsp, 40
+    call names_w
+    add eax, edi
+    cmp eax, [colw]
+    lea rsp, [rsp+40]
     ret
 
 ; the replies, next to each other if there's room. ecx = y, eax = where they end
@@ -3417,7 +3793,7 @@ lay_cards:
     lea r8, [rw]
     mov [r8+rbx*4], ecx
     inc ebx
-    cmp rbx, [ncand]
+    cmp ebx, [ncards]
     jae .rowend
     mov eax, ebx
     sub eax, r15d
@@ -3431,7 +3807,7 @@ lay_cards:
     cmp r15d, ebx
     jb .rh
     add r12d, edi
-    cmp rbx, [ncand]
+    cmp ebx, [ncards]
     jae .out
     add r12d, r13d
     jmp .row
@@ -3586,7 +3962,7 @@ render:
     mov ecx, ebx
     call draw_card
     inc ebx
-    cmp rbx, [ncand]
+    cmp ebx, [ncards]
     jb .c
 .around:
     ; there's more below: it fades out instead of just stopping. the top doesn't need
@@ -3673,7 +4049,7 @@ draw_start:
 .self:
     wput "W is for writing it yourself. "
 .saved:
-    wput "What you keep is saved to "
+    wput "Ctrl+R starts a new chat with a random question. What you keep is saved to "
     lea rdx, [wout]
     call wwide
     wput " right away."
@@ -3825,7 +4201,8 @@ draw_card:
     cmp dword [base], 0
     cmovne eax, ecx
     mov [rsp+40], eax           ; what stands out in it
-    ; r12 = 0 still to come, 1 being written, 2 done, 3 done and under the mouse
+    ; r12 = 0 still to come, 1 being written, 2 done, 3 done and under the mouse. an empty
+    ; one never gets to 3, there's nothing to click
     mov r12d, 2
     cmp dword [state], S_GEN
     jne .hot
@@ -4002,6 +4379,15 @@ draw_card:
     jz .out
     lea rax, [rnl]
     mov r14d, [rax+rbx*4]
+    cmp r12d, 1
+    je .some
+    mov ecx, [base]
+    add ecx, ebx
+    call live_empty
+    test eax, eax
+    jz .some
+    xor r14d, r14d
+.some:
     lea rax, [rtext]
     mov rcx, [rax+rbx*8]
     lea rax, [rlines]
@@ -4293,6 +4679,8 @@ draw_box:
     push rdi
     push r12
     push r13
+    push r14
+    push r15
     sub rsp, 32
     xor ecx, ecx
     mov edx, [viewb]
@@ -4387,25 +4775,32 @@ draw_box:
     mov r11d, DT_CENTER
     mov eax, r13d
     call label
-    cmp dword [state], S_OWN
-    jne .out
-    px eax, 8
     mov r9d, [backw]
+    test r9d, r9d
+    jz .out
+    px eax, 8
     sub r9d, eax
     mov edx, ebx
     sub edx, [backw]
-    mov ecx, H_BACK
     mov r8d, edi
     mov r10d, esi
+    mov ecx, H_BACK
     lea r11, [s_back]
     lea rax, [s_esc]
+    cmp dword [state], S_OWN
+    je .inbox
+    mov ecx, H_RAND
+    mov r11, [rname]
+    lea rax, [s_ctrlr]
+.inbox:
     call button
     jmp .out
 .bar:
-    mov ebx, [colx]             ; the buttons go to the left from here
-    add ebx, [colw]
-    px eax, 10
-    sub ebx, eax
+    px eax, 54
+    mov r14d, [boxy]
+    add r14d, [boxh]
+    sub r14d, eax               ; the lowest row
+    call .right
     cmp dword [state], S_PICK
     je .choose
     mov ecx, H_STOP
@@ -4440,31 +4835,18 @@ draw_box:
     lea rdx, [whelp]
     call wwide
     wput " is writing reply "
-    mov edx, [wcur]
-    inc edx
-    call wdec
-    wput " of "
-    mov rdx, [ncand]
-    call wdec
-    wput ", "
-    mov rcx, [t_round]
-    call time_since
-    cvttsd2si rdx, xmm0
-    call wdec
-    wput " s"
+    call .which
+    call .there
+    jle .say
+    lea rdi, [wbuf]
+    wput "Reply "
+    call .which
     jmp .say
 .choose:
-    ; a narrow window gets short buttons and fewer words
-    lea rsi, [b_long]
-    call .room
-    px ecx, 230
-    add eax, ecx
-    cmp eax, [colw]
-    jle .buttons
-    lea rsi, [b_short]
-.buttons:
+    mov rsi, [bnames]
+    mov r13d, [ncards]
     mov r11, [rsi]
-    cmp qword [ncand], 1
+    cmp r13d, 1
     cmove r11, [rsi+24]
     mov ecx, H_NONE
     wstr rax, "0"
@@ -4480,16 +4862,45 @@ draw_box:
     mov r11, [rsi+16]
     wstr rax, "W"
     call .button
+    cmp dword [rows], 1
+    je .last
+    mov r14d, [boxy]
+    call .right
+.last:
+    mov ecx, H_RAND
+    mov r11, [rsi+32]
+    lea rax, [s_ctrlr]
+    call .button
     call zero
     mov r12d, eax
+    ; is there anything to keep?
+    xor r15d, r15d
+.any:
+    mov ecx, [base]
+    add ecx, r15d
+    call live_empty
+    test eax, eax
+    jz .some
+    inc r15d
+    cmp r15d, r13d
+    jb .any
+.some:
     xor esi, esi                ; how short, 0 to 2
 .words:
     lea rdi, [wbuf]
+    cmp r15d, r13d
+    jb .press
+    wput "Nothing to keep"
+    cmp esi, 1
+    jb .zero
+    je .shorter
+    jmp .fits
+.press:
     wput "Press 1"
-    mov rdx, [ncand]
-    cmp rdx, 1
+    cmp r13d, 1
     je .click
     wput "-"
+    mov edx, r13d
     call wdec
 .click:
     cmp esi, 2
@@ -4497,7 +4908,7 @@ draw_box:
     wput " or click"
     test esi, esi
     jnz .shorter
-    cmp qword [ncand], 1
+    cmp r13d, 1
     je .one
     wput " to keep the best one"
     jmp .zero
@@ -4507,10 +4918,10 @@ draw_box:
     cmp r12d, 1
     jb .fits
     je .asks
-    wput ". 0 drops the message this time"
+    wput ". 0 drops the message"
     jmp .fits
 .asks:
-    wput ". 0 asks the helper this time"
+    wput ". 0 asks the helper now"
     jmp .fits
 .shorter:
     cmp r12d, 1
@@ -4521,15 +4932,7 @@ draw_box:
 .asks2:
     wput ". 0 asks the helper"
 .fits:
-    mov word [rdi], 0
-    mov ecx, F_TEXT
-    call font
-    lea rcx, [wbuf]
-    call text_w
-    px ecx, 32
-    add eax, ecx
-    add eax, [colx]
-    cmp eax, ebx
+    call .there
     jle .say
     inc esi
     cmp esi, 2
@@ -4545,20 +4948,64 @@ draw_box:
     sub r8d, ecx
     px eax, 12
     sub r8d, eax
-    mov r9d, [boxh]
+    px r9d, 54
     lea r10, [wbuf]
     mov r11d, DT_LEFT
     mov eax, DIM
     call label
 .out:
     add rsp, 32
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rdi
     pop rsi
     pop rbx
     ret
-; ecx = H_*, r11 = what it says, rax = the key. ends at ebx, and moves that along
+; ebx = where the buttons of a row start, they go to the left from there
+.right:
+    mov ebx, [colx]
+    add ebx, [colw]
+    px eax, 10
+    sub ebx, eax
+    ret
+; which reply the helper is at, at rdi
+.which:
+    sub rsp, 40
+    mov edx, [wcur]
+    inc edx
+    call wdec
+    wput " of "
+    mov rdx, [ncand]
+    call wdec
+    wput ", "
+    mov rcx, [t_round]
+    call time_since
+    cvttsd2si rdx, xmm0
+    call wdec
+    wput " of "
+    mov edx, PATIENCE
+    call wdec
+    wput " s"
+    add rsp, 40
+    ret
+; does what's in wbuf up to rdi go next to the buttons? jle = yes
+.there:
+    sub rsp, 40
+    mov word [rdi], 0
+    mov ecx, F_TEXT
+    call font
+    lea rcx, [wbuf]
+    call text_w
+    px ecx, 32
+    add eax, ecx
+    add eax, [colx]
+    cmp eax, ebx
+    lea rsp, [rsp+40]
+    ret
+; ecx = H_*, r11 = what it says, rax = the key. ends at ebx, in the row at r14d, and moves
+; ebx along
 .button:
     push rsi
     push rdi
@@ -4575,10 +5022,10 @@ draw_box:
     mov ecx, esi
     mov edx, ebx
     px r10d, 34
-    mov r8d, [boxh]
+    px r8d, 54
     sub r8d, r10d
     sar r8d, 1
-    add r8d, [boxy]
+    add r8d, r14d
     mov r11, rdi
     mov rax, r12
     call button
@@ -4589,8 +5036,9 @@ draw_box:
     pop rdi
     pop rsi
     ret
-; rsi = the buttons' names. eax = how much room they take
-.room:
+
+; rsi = b_long or b_short. eax = how much room the buttons take, all in a row
+names_w:
     push rdi
     sub rsp, 32
     mov rcx, [rsi]
@@ -4599,6 +5047,10 @@ draw_box:
     mov edi, eax
     mov rcx, [rsi+16]
     wstr rdx, "W"
+    call button_w
+    add edi, eax
+    mov rcx, [rsi+32]
+    lea rdx, [s_ctrlr]
     call button_w
     add edi, eax
     cmp qword [help_name], 0
@@ -4624,11 +5076,14 @@ s_none2  dw __utf16__("None"), 0
 s_help2  dw __utf16__("Helper"), 0
 s_write2 dw __utf16__("Write"), 0
 s_no     dw __utf16__("No"), 0
+s_rand   dw __utf16__("Random question"), 0
+s_rand2  dw __utf16__("Random"), 0
 s_back   dw __utf16__("Back"), 0
 s_esc    dw __utf16__("Esc"), 0
-align 8
-b_long   dq s_none, s_help, s_write, s_not ; the last one's instead of the first with n=1
-b_short  dq s_none2, s_help2, s_write2, s_no
+s_ctrlr  dw __utf16__("Ctrl+R"), 0
+align 8                         ; (the fourth one's instead of the first with only one reply)
+b_long   dq s_none, s_help, s_write, s_not, s_rand
+b_short  dq s_none2, s_help2, s_write2, s_no, s_rand2
 section .text
 
 ; what's loaded, where it goes, and how it's going
@@ -4720,7 +5175,7 @@ draw_status:
 ;   !type text        in the message box without sending it, \n is a new line
 ;   !hover n, !click n    the mouse on reply n, or on H_*
 ;   !wheel n          120 = a notch up
-;   !key n            a virtual key
+;   !key n, !ctrl n   a virtual key, the second one with ctrl
 ;   !enter            enter in the message box, for what !type put there
 ;   !wait ms          the button by the message box takes a moment before it works
 ;   !quit             closes the window
@@ -4929,6 +5384,8 @@ command:
     je .quit
     cmp eax, 'ente'
     je .enter
+    cmp eax, 'ctrl'
+    je .ctrl
     and eax, 0xffffff
     cmp eax, 'dpi'
     je .dpi
@@ -4995,6 +5452,23 @@ command:
     xor r9d, r9d
     call SendMessageW
     jmp .out
+.ctrl:
+    mov rcx, rsi
+    call parse_int
+    mov rdi, rax
+    mov ebx, 0x80
+    call .keys
+    call box_shown
+    mov rcx, [hwnd]
+    test eax, eax
+    cmovnz rcx, [edit]
+    mov edx, 0x100
+    mov r8, rdi
+    xor r9d, r9d
+    call SendMessageW
+    xor ebx, ebx
+    call .keys
+    jmp .out
 .enter:
     mov rcx, [edit]
     mov edx, 0x100
@@ -5054,6 +5528,20 @@ command:
     pop rdi
     pop rsi
     pop rbx
+    ret
+; ctrl's down (0x80) or up in this thread, bl says which
+.keys:
+    push rdi
+    sub rsp, 32
+    lea rdi, [wbuf]
+    xor eax, eax
+    mov ecx, 256 / 8
+    rep stosq
+    mov [wbuf+0x11], bl
+    lea rcx, [wbuf]
+    call SetKeyboardState
+    add rsp, 32
+    pop rdi
     ret
 ; the middle of what's named at rsi, as in a mouse message
 .find:

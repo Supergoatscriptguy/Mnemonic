@@ -51,7 +51,7 @@ w_helper db "helper", 0
 w_me     db "me", 0
 w_nobody db "-", 0
 align 8
-whos     dq w_model, w_helper, w_me
+whos     dq w_model, w_helper, w_helper, w_me
 align 8
 c_temp   dq 0.8
 c_topp   dq 0.9
@@ -171,7 +171,7 @@ live_open:
     call mem_alloc
     mov [toks], rax
     mov rbx, [ncand]
-    lea rbx, [rbx*2+1]          ; slots
+    lea rbx, [rbx+rbx*2+1]      ; slots
     imul rcx, rbx, REPMAX
     call mem_alloc
     mov [cbuf], rax
@@ -384,6 +384,77 @@ live_put:
     pop rbx
     ret
 
+; ecx = the slot of a reply. eax = 1 if there's nothing to see in it, only spaces and line
+; breaks at most. one like that is no use to anybody, don't live_keep it
+global live_empty
+live_empty:
+    lea rax, [clen]
+    mov rdx, [rax+rcx*8]
+    imul rcx, rcx, REPMAX
+    add rcx, [cbuf]
+; rcx = text, rdx = bytes. the same for any utf-8
+global blank
+blank:
+    add rdx, rcx
+.next:
+    cmp rcx, rdx
+    jae .yes
+    movzx eax, byte [rcx]
+    inc rcx
+    cmp eax, ' '
+    jbe .next
+    cmp eax, 0x7f
+    je .next
+    movzx r8d, word [rcx]       ; the rest of a longer one
+    cmp eax, 0xc2
+    je .c2
+    cmp eax, 0xe2
+    je .e2
+    cmp eax, 0xe3
+    je .e3
+    cmp eax, 0xef
+    jne .no
+    cmp r8d, 0xbfbb             ; a byte order mark
+    je .three
+.no:
+    xor eax, eax
+    ret
+.c2:
+    inc rcx
+    cmp r8b, 0xa0               ; the ones below are control characters
+    jbe .next
+    cmp r8b, 0xad               ; a soft hyphen
+    je .next
+    jmp .no
+.e3:
+    cmp r8d, 0x8080             ; the wide space
+    jne .no
+.three:
+    add rcx, 2
+    jmp .next
+.e2:
+    add rcx, 2
+    mov eax, r8d
+    shr eax, 8
+    cmp r8b, 0x81
+    je .e281
+    cmp r8b, 0x80
+    jne .no
+    cmp eax, 0x90               ; all kinds of spaces, some with no width
+    jb .next
+    sub eax, 0xa8
+    cmp eax, 8
+    jb .next
+    jmp .no
+.e281:
+    sub eax, 0x9f
+    cmp eax, 0x11
+    jb .next
+    jmp .no
+.yes:
+    mov eax, 1
+    ret
+
 ; none of the replies is good. eax = 1 if that was the second time, then the message
 ; is gone too
 global live_none
@@ -469,7 +540,7 @@ live_keep:
     mov r15d, eax               ; cut?
     mov eax, ebx
     xor edx, edx
-    div dword [ncand]           ; 0, 1 or 2, see SLOTS
+    div dword [ncand]           ; 0 to 3, see SLOTS
     lea rcx, [xfrom]
     mov [rcx+r14], al
     lea rcx, [xstate]
@@ -1093,9 +1164,10 @@ log_add:
     mov al, 9
     stosb
     lea rdx, [w_nobody]
-    cmp r14d, 1
-    cmovb rdx, [smodel]
-    cmove rdx, [helper]
+    cmp r14d, 3
+    cmovb rdx, [helper]
+    test r14d, r14d
+    cmovz rdx, [smodel]
     call .str
     mov al, 9
     stosb

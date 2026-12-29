@@ -21,11 +21,7 @@ section .text
 global mem_alloc
 mem_alloc:
     sub rsp, 40
-    mov rdx, rcx
-    xor ecx, ecx
-    mov r8d, MEM_COMMIT | MEM_RESERVE
-    mov r9d, PAGE_RW
-    call VirtualAlloc
+    call mem_try
     test rax, rax
     jz .fail
     add rsp, 40
@@ -34,7 +30,16 @@ mem_alloc:
     lea rcx, [e_nomem]
     call fatal
 
-; rcx = ptr from mem_alloc
+; the same, but rax = 0 if there isn't any
+global mem_try
+mem_try:
+    mov rdx, rcx
+    xor ecx, ecx
+    mov r8d, MEM_COMMIT | MEM_RESERVE
+    mov r9d, PAGE_RW
+    jmp VirtualAlloc
+
+; rcx = ptr from mem_alloc or mem_try
 global mem_free
 mem_free:
     xor edx, edx

@@ -1822,6 +1822,14 @@ live:
     cmp rax, [ncand]
     ja .key
     mov ebx, eax
+    test eax, eax
+    jz .good
+    lea ecx, [rax-1]
+    call live_empty             ; nothing in there to keep
+    test eax, eax
+    jnz .key
+.good:
+    mov eax, ebx
     mov rdi, [obuf]
     add al, '0'
     stosb

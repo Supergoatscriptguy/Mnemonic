@@ -161,7 +161,7 @@ ollama_alive:
     add rsp, 40
     ret
 
-; rcx = request. clears it and gets its buffers
+; rcx = request. clears it and gets its buffers. eax = 0 if there's no memory for them
 global ollama_new
 ollama_new:
     push rbx
@@ -173,22 +173,36 @@ ollama_new:
     xor eax, eax
     rep stosq
     mov ecx, OL_RAWCAP
-    call mem_alloc
+    call mem_try
     mov [rbx+OL_RAW], rax
+    test rax, rax
+    jz .none
     mov ecx, OL_BODYCAP
-    call mem_alloc
+    call mem_try
     mov [rbx+OL_BODY], rax
+    test rax, rax
+    jz .none
     ; the thinking and the reply share one, text without its escapes only gets shorter
     mov ecx, OL_RAWCAP + 16
-    call mem_alloc
+    call mem_try
     mov [rbx+OL_THOUGHT], rax
+    test rax, rax
+    jz .none
     inc rax
     mov [rbx+OL_TEXT], rax
+    mov eax, 1
+.out:
     add rsp, 40
     pop rdi
     pop rbx
     ret
+.none:
+    mov rcx, rbx
+    call ollama_free
+    xor eax, eax
+    jmp .out
 
+; rcx = request. one that didn't get all its buffers is fine too
 global ollama_free
 ollama_free:
     push rbx
@@ -447,6 +461,19 @@ complaint:
     add rsp, 40
     ret
 
+; rcx = a request that another thread is waiting for in ollama_chat. that gets OE_DOWN
+; right away, and the server sees us hang up. the request has to be there still, and it
+; can't be used again
+global ollama_cancel
+ollama_cancel:
+    mov qword [rcx+OL_GONE], 1
+    xor eax, eax
+    xchg [rcx+OL_REQ], rax      ; whoever takes it out of there closes it
+    mov rcx, rax
+    test rax, rax
+    jnz WinHttpCloseHandle
+    ret
+
 ; rcx = connection, rdx = request with its body written and the length in OL_RLEN, or 0
 ; to only see if there's an answer. eax = OE_ code. winhttp keeps the tcp connection
 ; open for the next one by itself
@@ -490,9 +517,15 @@ http:
     test rax, rax
     jz .out
     mov r12, rax
+    test rbx, rbx
+    jz .limits
+    xchg [rbx+OL_REQ], rax
+    cmp qword [rbx+OL_GONE], 0
+    jne .close
+.limits:
     ; nothing comes back until the whole answer is written, and there's a separate limit
     ; for the headers that's 90 s if it's left alone
-    mov rcx, rax
+    mov rcx, r12
     mov edx, 10000
     mov r8d, 10000
     mov r9d, 60000
@@ -585,6 +618,13 @@ http:
     mov edi, OE_TIME
 .close:
     mov rcx, r12
+    test rbx, rbx
+    jz .shut
+    xor ecx, ecx
+    xchg [rbx+OL_REQ], rcx
+    test rcx, rcx
+    jz .out                     ; ollama_cancel did that
+.shut:
     call WinHttpCloseHandle
 .out:
     mov eax, edi

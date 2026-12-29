@@ -2,8 +2,8 @@
 ; include after lib.inc
 
 extern live_args, live_open, live_say, live_feed, live_reply, live_keep, live_none
-extern live_drop, live_put, live_undo, live_new, live_close
-extern load_model, reply, whole, message
+extern live_drop, live_put, live_empty, live_undo, live_new, live_close
+extern load_model, reply, whole, blank, message
 extern rng, tctx, toks, maxgen, ncand, outpath, line, linelen
 extern cbuf, clen, cntok, ccut, nx, hist, nhist
 extern srclog, helper
@@ -12,8 +12,8 @@ extern kept, written, rejected, dropped
 MAXTOK  equ 1 << 20
 MAXLINE equ 16384               ; a typed message
 REPMAX  equ 1 << 20             ; bytes of one reply
-SLOTS   equ 9 + 9 + 1           ; room for replies: n of the model's, n of a helper's, one
-                                ; I wrote myself. that's how live_keep tells them apart
+SLOTS   equ 9 + 9 + 9 + 1       ; room for replies: n of the model's, two times n of a helper's,
+                                ; one I wrote myself. that's how live_keep tells them apart
 ; what live_say has to tell
 SAY_LONG equ 1                   ; the message got cut
 SAY_FULL equ 2                   ; the oldest exchanges had to go

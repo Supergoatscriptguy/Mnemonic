@@ -1,7 +1,7 @@
 ; talking to a model server, see ollama.asm. a program opens one connection, and every
 ; thread that asks something has a request of its own
 extern ollama_open, ollama_close, ollama_alive, ollama_new, ollama_free
-extern ollama_body, ollama_chat, ollama_read
+extern ollama_body, ollama_chat, ollama_read, ollama_cancel
 
 ; the connection
 OC_SESSION equ 0
@@ -38,7 +38,9 @@ OL_STATUS  equ 168              ; http status
 OL_RAW     equ 176              ; the answer as it came, 0 terminated
 OL_RLEN    equ 184
 OL_BODY    equ 192              ; what got sent. free to use between requests
-OL_SIZE    equ 200
+OL_REQ     equ 200              ; winhttp's handle while it's waiting for the answer
+OL_GONE    equ 208              ; 1 after ollama_cancel, nothing gets sent with it any more
+OL_SIZE    equ 216
 
 OM_ROLE    equ 0                ; ROLE_SYSTEM, ROLE_USER or ROLE_ASSIST, see docs.inc
 OM_TEXT    equ 8

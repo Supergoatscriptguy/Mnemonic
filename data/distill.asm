@@ -169,6 +169,7 @@ e_mine   db "that .txt wasn't made by distill (there's no .jsonl next to it), pi
 e_other  db "that .jsonl was made with other settings or prompts, pick another out= (count=0 still works)", 0
 e_write  db "can't write to out=", 0
 e_http   db "can't open winhttp", 0
+e_mem    db "out of memory", 0
 e_many   db "count is limited to 2 million", 0
 e_ctx    db "ctx has to leave room for the prompt, make it max + 1500 or more", 0
 e_weight db "all the kinds have weight 0", 0
@@ -850,6 +851,11 @@ buffers:
 .buf:
     lea rcx, [rsi+T_OL]
     call ollama_new
+    test eax, eax
+    jnz .new
+    lea rcx, [e_mem]
+    call fatal
+.new:
     push rsi
     lea rdi, [rsi+T_OL]
     lea rsi, [base]

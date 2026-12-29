@@ -1,7 +1,8 @@
 ; the helper: a better model in ollama that answers when the small one can't, for pickgui.
 ; it gets the chat the way the small model has it, with data\pick\helper.txt in front.
 ; every round has a thread and memory of its own, so the window can walk away from it any
-; time. the request that's running then still goes on until it's done, just for nobody
+; time. the request that's running then gets cancelled, ollama does one after the other and
+; the next round would have to wait for it
 ; needs: ; uses: chat\live data\ollama data\json   and   ; libs: winhttp.lib
 default rel
 bits 64
@@ -12,9 +13,8 @@ bits 64
 %include "data/docs.inc"
 %include "data/ollama.inc"
 
-extern CreateThread, CloseHandle, PostMessageW
+extern CreateThread, WaitForSingleObject, CloseHandle, PostMessageW
 
-TIMEOUT equ 300000              ; ms for one reply, it may have to load the model first
 CTX     equ 8192                ; more than any of our models has, and room for the reply
 
 section .rdata
@@ -36,6 +36,7 @@ help_port resq 1
 conn     resb OC_SIZE
 nogpu    resq 1
 threads  resq 1
+last     resq 1                 ; the thread of the last round
 lastid   resd 1
 
 section .text
@@ -83,7 +84,8 @@ help_init:
     ret
 
 ; rcx = window. starts a round on the last message, ncand replies. rax = the round, the
-; window gets M_HELP for each reply and has to help_drop it in the end
+; window gets M_HELP for each reply and has to help_drop it in the end. rax = 0 if there's
+; no memory for it
 global help_ask
 help_ask:
     push rbx
@@ -102,8 +104,14 @@ help_ask:
     imul rcx, [ncand], REPMAX
     add rcx, r13
     add rcx, r14
-    call mem_alloc
+    call mem_try
     mov rbx, rax
+    test rax, rax
+    jz .out
+    lea rcx, [rbx+J_REQ]
+    call ollama_new
+    test eax, eax
+    jz .nomem
     mov [rbx+J_HWND], r15
     inc dword [lastid]
     mov eax, [lastid]
@@ -159,6 +167,8 @@ help_ask:
     mov ecx, OM_SIZE
     div rcx
     mov [rbx+J_NMSG], rax
+    mov rax, [last]
+    mov [rbx+J_PREV], rax
     xor ecx, ecx
     xor edx, edx
     lea r8, [ask]
@@ -166,8 +176,10 @@ help_ask:
     mov [rsp+32], rcx
     mov [rsp+40], rcx
     call CreateThread
-    mov rcx, rax
-    call CloseHandle
+    test rax, rax
+    jz .nothread
+    mov [last], rax
+.out:
     mov rax, rbx
     add rsp, 48
     pop r15
@@ -178,11 +190,32 @@ help_ask:
     pop rsi
     pop rbx
     ret
+.nothread:
+    lea rcx, [rbx+J_REQ]
+    call ollama_free
+.nomem:
+    mov rcx, rbx
+    call mem_free
+    xor ebx, ebx
+    jmp .out
 
-; rcx = a round. whoever is the last to let go of it frees it
+; rcx = a round the window is done with, finished or not
 global help_drop
 help_drop:
-    mov dword [rcx+J_QUIT], 1
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    mov dword [rbx+J_QUIT], 1
+    lea rcx, [rbx+J_REQ]
+    call ollama_cancel
+    mov rcx, rbx
+    call let_go
+    add rsp, 32
+    pop rbx
+    ret
+
+; whoever is the last to let go of it frees it
+let_go:
     lock dec dword [rcx+J_REFS]
     jz mem_free
     ret
@@ -196,12 +229,18 @@ ask:
     sub rsp, 40
     mov rbx, rcx
     lea r12, [rbx+J_REQ]
-    mov rcx, r12
-    call ollama_new
+    ; one that got cancelled is about to be over
+    mov rcx, [rbx+J_PREV]
+    test rcx, rcx
+    jz .first
+    mov edx, 5000
+    call WaitForSingleObject
+    mov rcx, [rbx+J_PREV]
+    call CloseHandle
+.first:
     call how
     test eax, eax
-    mov eax, HE_FILE
-    jz .failed
+    jnz .failed
     mov rax, [help_name]
     mov [r12+OL_MODEL], rax
     lea rax, [rbx+J_MSGS]
@@ -219,7 +258,7 @@ ask:
     mov [r12+OL_CPU], rax
     mov rax, [threads]
     mov [r12+OL_THREADS], rax
-    mov qword [r12+OL_WAIT], TIMEOUT
+    mov qword [r12+OL_WAIT], PATIENCE * 1000
     xor esi, esi
 .r:
     cmp dword [rbx+J_QUIT], 0
@@ -253,6 +292,12 @@ ask:
     call plain
     sub rax, rdi
     mov [rbx+J_LEN+rsi*8], rax
+    mov rcx, rdi
+    mov rdx, rax
+    call blank
+    test eax, eax
+    mov eax, HE_EMPTY
+    jnz .failed
     mov r9d, esi
     call .tell
     inc esi
@@ -285,7 +330,7 @@ ask:
     call mem_free
 .drop:
     mov rcx, rbx
-    call help_drop
+    call let_go
     xor eax, eax
     add rsp, 40
     pop r12
@@ -301,19 +346,37 @@ ask:
     jmp PostMessageW
 
 ; rbx = round. the instructions, without the lines that start with #, are its first
-; message. read every time, so they can be edited while pickgui runs. eax = 0 if they
-; aren't there
+; message. read every time, so they can be edited while pickgui runs. eax = 0 or an HE_
 how:
     push rsi
     push rdi
     sub rsp, 40
     lea rcx, [f_how]
-    call file_read_all
-    test rax, rax
-    jz .out
-    mov [rbx+J_HOW], rax
+    call file_open
+    mov ecx, HE_FILE
+    cmp rax, -1
+    je .no
     mov rsi, rax
+    mov rcx, rax
+    call file_size
     mov rdi, rax
+    lea rcx, [rax+1]            ; (file_read_all quits without memory)
+    call mem_try
+    mov [rbx+J_HOW], rax
+    test rax, rax
+    jz .close
+    mov rcx, rsi
+    mov rdx, rax
+    mov r8, rdi
+    call file_read
+.close:
+    mov rcx, rsi
+    call file_close
+    mov ecx, HE_MEM
+    mov rsi, [rbx+J_HOW]
+    mov rdi, rsi
+    test rsi, rsi
+    jz .no
     cmp word [rsi], 0xbbef      ; a byte order mark
     jne .line
     add rsi, 3
@@ -345,8 +408,9 @@ how:
     mov qword [rbx+J_MSGS+OM_ROLE], ROLE_SYSTEM
     mov [rbx+J_MSGS+OM_TEXT], rax
     mov [rbx+J_MSGS+OM_LEN], rdx
-    mov eax, 1
-.out:
+    xor ecx, ecx
+.no:
+    mov eax, ecx
     add rsp, 40
     pop rdi
     pop rsi
