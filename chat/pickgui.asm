@@ -129,6 +129,7 @@ TOASTLN equ 8                   ; lines of it
 ; utf-16 text at rdi, like put
 %macro wput 1
     section .rdata
+    align 2, db 0
     %%s dw __utf16__(%1)
     %%n equ ($ - %%s) / 2
     section .text
@@ -142,6 +143,7 @@ TOASTLN equ 8                   ; lines of it
 ; a zero terminated utf-16 literal's address
 %macro wstr 2
     section .rdata
+    align 2, db 0
     %%s dw __utf16__(%2), 0
     section .text
     lea %1, [%%s]
@@ -159,6 +161,10 @@ f_tok    db "datasets\tokenizer.bin", 0
 e_nomod  db "can't find the model", 0
 e_notmod db "that's not a model file, it has to be a .mnm from bin\quantize", 0
 e_script db "can't read the script", 0
+e_window db "can't make the window", 0
+; windows takes utf-16 text on even addresses only. on an odd one RegisterClassExW just
+; fails (998), and a longer name up there once moved these by a byte
+align 2, db 0
 w_class  dw __utf16__("mnemonic-pick"), 0
 w_title  dw __utf16__("Mnemonic"), 0
 w_edit   dw __utf16__("EDIT"), 0
@@ -796,6 +802,8 @@ make_window:
     lea rax, [w_class]
     mov [rcx+64], rax
     call RegisterClassExW
+    test ax, ax
+    jz .none
     xor ecx, ecx
     lea rdx, [w_class]
     lea r8, [w_title]
@@ -810,6 +818,13 @@ make_window:
     mov qword [rsp+88], 0
     call CreateWindowExW
     mov [hwnd], rax
+    test rax, rax
+    jnz .made
+.none:
+    ; without this it sat there with no window, waiting for messages that never come
+    lea rcx, [e_window]
+    call fatal
+.made:
     ; the message box is a plain edit control, all the looks are painted around it
     xor ecx, ecx
     lea rdx, [w_edit]
@@ -5066,6 +5081,7 @@ names_w:
     ret
 
 section .rdata
+align 2, db 0
 i_send   dw 0xe74a, 0           ; an arrow up
 i_save   dw 0xe73e, 0           ; a check mark
 s_none   dw __utf16__("None of these"), 0
