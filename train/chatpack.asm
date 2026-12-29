@@ -1,5 +1,5 @@
 ; chatpack out.tok in.tok [in.tok*3 ...] [+in.tok ...] [~in.tok ...] [^in.tok ...]
-;          [ctx=1024] [seed=1] [maxreply=0]
+;          [ctx=1024] [seed=1] [maxreply=0] [noempty=0] [cut=0]
 ; chat .tok files -> one file for fine-tuning. the conversations (each input
 ; repeated *N times) get shuffled and packed into blocks of exactly ctx tokens:
 ; every block starts at a conversation and none crosses into the next block, the
@@ -16,8 +16,15 @@
 ; many as fit), so chats run long and change subject. the ones with a system
 ; message stay on their own, it'd keep applying to whatever came after
 ; ^in.tok: like ~ but only ever first in a chat (greetings)
-; maxreply=N: replies over N tokens stay as context but aren't targets. a
-; conversation with nothing left to learn from is left out
+; maxreply=N: replies over N tokens aren't targets. if the conversation has
+; other replies they stay in it as context, if not there's nothing left to learn
+; from and the whole conversation is left out. the report counts both
+; noempty=1: an empty reply goes, along with the user turn it answers
+; cut=N: replies of N tokens or more that stop mid sentence (they come that way
+; from the source) aren't targets, so the model doesn't learn to stop there. same
+; rule as maxreply: context if something else in the conversation is a target,
+; otherwise the conversation goes with it, which on single reply sets is most of
+; them. see cutoff for what counts
 ; uses: tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -30,6 +37,7 @@ MAXIN  equ 64
 MAXCV  equ 16 << 20             ; conversations, repeats included (generated sets can be millions)
 WINDOW equ 1024                  ; how far ahead to look for one that fits
 CHUNK  equ 32 << 20             ; output buffer
+TAIL   equ 4096                  ; a reply's last bytes, for cut=
 
 ; a conversation: pointer to its tokens, token count (bit 62: goes first in a block)
 CV_PTR equ 0
@@ -41,9 +49,20 @@ LOOK   equ 256                  ; how far join looks for one that still fits
 
 section .rdata
 k_ctx    db "ctx", 0
+k_known  db "ctx", 0, "seed", 0, "maxreply", 0, "noempty", 0, "cut", 0, 0
+e_unknown db "error: unknown option: ", 0
 k_seed   db "seed", 0
 k_maxr   db "maxreply", 0
-e_usage  db "usage: chatpack out.tok in.tok [in.tok*N ...] [+in.tok ...] [~in.tok ...] [^in.tok ...] [ctx=1024] [seed=1] [maxreply=0]", 0
+k_noemp  db "noempty", 0
+k_cut    db "cut", 0
+d_tok    db "datasets\tokenizer.bin", 0
+e_tok    db "cut= needs datasets\tokenizer.bin, the one the inputs were made with", 0
+s_open   db ",:([{-/&"
+s_close  db '"', "')]*"
+s_http   db "http:"
+s_https  db "https:"
+s_www    db "www."
+e_usage  db "usage: chatpack out.tok in.tok [in.tok*N ...] [+in.tok ...] [~in.tok ...] [^in.tok ...] [ctx=1024] [seed=1] [maxreply=0] [noempty=0] [cut=0]", 0
 e_open   db "can't map ", 0
 e_chat   db "not a chat .tok file: ", 0
 e_hash   db "the inputs were made with different tokenizers", 0
@@ -79,7 +98,16 @@ outname  resq 1
 padbuf   resq 1                 ; ctx tokens of padding
 maxreply resq 1                 ; 0 = any length
 nlong    resq 1                 ; replies kept as context only
+nlonggone resq 1                ; ... and the ones that left with their conversation
 nnone    resq 1                 ; conversations left with no target
+noempty  resq 1
+cutmin   resq 1                 ; 0 = off
+ncutoff  resq 1                 ; replies kept as context only for stopping mid sentence
+ncutgone resq 1                 ; ... and dropped with their conversation
+nempty   resq 1                 ; empty replies taken out
+rcut     resq 1                 ; cut off ones in the last replies call
+changed  resq 1                 ; this conversation lost a reply
+tail     resb TAIL
 how      resb MAXIN             ; 1 = ~ input, 2 = ^
 pool     resq 1                 ; MAXCV entries like cv, without the <|bos|>
 npool    resq 1
@@ -177,6 +205,14 @@ start:
     call ExitProcess
 .go:
     call cfg_args
+    lea rcx, [k_known]
+    call cfg_unknown
+    test rax, rax
+    jz .known
+    lea rcx, [e_unknown]
+    mov rdx, rax
+    call cfg_refuse
+.known:
     lea rcx, [k_ctx]
     mov edx, 1024
     call cfg_int
@@ -191,6 +227,23 @@ start:
     xor edx, edx
     call cfg_int
     mov [maxreply], rax
+    lea rcx, [k_noemp]
+    xor edx, edx
+    call cfg_int
+    mov [noempty], rax
+    lea rcx, [k_cut]
+    xor edx, edx
+    call cfg_int
+    mov [cutmin], rax
+    test rax, rax
+    jz .notok
+    lea rcx, [d_tok]
+    call tok_load
+    test eax, eax
+    jnz .notok
+    lea rcx, [e_tok]
+    call fatal
+.notok:
     lea rcx, [garena]
     mov rdx, 1 << 33
     call arena_init
@@ -265,6 +318,13 @@ gather:
 .sethash:
     mov [hash], rax
 .hashok:
+    cmp qword [cutmin], 0
+    je .tokok
+    cmp rax, [tok_hash]
+    je .tokok
+    lea rcx, [e_tok]
+    call fatal
+.tokok:
     mov r13, [rsi+TF_NTOK]
     lea rdi, [rsi+TF_SIZE]      ; tokens
 .copy:
@@ -321,6 +381,11 @@ addcv:
     lea rsi, [rdi+r14*2]        ; its tokens
     mov rbx, rcx
     sub rbx, r14                ; how many
+    mov qword [changed], 0
+    cmp qword [noempty], 0
+    je .len
+    call drop_empty
+.len:
     cmp rbx, [ctx]
     jbe .fits
     ; too long: keep whole turns, up to the last assistant <|end|> that fits.
@@ -367,17 +432,22 @@ addcv:
     mov rdx, rbx
     xor ecx, ecx
     call replies
-    cmp qword [maxreply], 0
-    je .keep
+    mov rax, [maxreply]
+    or rax, [cutmin]
+    or rax, [changed]
+    jz .keep
+    mov rax, [rcut]
     test r8, r8
     jnz .some
+    add [nlonggone], r9
+    add [ncutgone], rax
     inc qword [nnone]
-    add [nlong], r9
     jmp .ret
 .some:
-    test r9, r9
-    jz .keep
     add [nlong], r9
+    add [ncutoff], rax
+    add r9, rax
+    jz .keep
     ; the input is mapped read only, unmask a copy
     lea rcx, [garena]
     lea rdx, [rbx*2]
@@ -450,9 +520,81 @@ newcv:
     add rsp, 40
     ret
 
+; takes the empty replies out of the conversation at rsi, rbx tokens, each with
+; the user turn before it. the input is mapped read only, so that goes to a copy
+drop_empty:
+    xor ecx, ecx
+.find:
+    lea rax, [rcx+1]
+    cmp rax, rbx
+    jae .none
+    movzx eax, word [rsi+rcx*2]
+    and eax, MASKBIT - 1
+    cmp eax, TOK_ASSIST
+    jne .nf
+    movzx eax, word [rsi+rcx*2+2]
+    and eax, MASKBIT - 1
+    cmp eax, TOK_END
+    je .some
+.nf:
+    inc rcx
+    jmp .find
+.none:
+    ret
+.some:
+    sub rsp, 40
+    lea rcx, [garena]
+    lea rdx, [rbx*2]
+    mov r8d, 2
+    call arena_alloc
+    mov r9, rax
+    xor ecx, ecx                ; in
+    xor edx, edx                ; out
+    mov r8, -1                  ; out position of an unanswered user turn
+.t:
+    cmp rcx, rbx
+    jae .done
+    movzx eax, word [rsi+rcx*2]
+    mov r10d, eax
+    and r10d, MASKBIT - 1
+    cmp r10d, TOK_USER
+    jne .nu
+    mov r8, rdx
+.nu:
+    cmp r10d, TOK_ASSIST
+    jne .put
+    lea r11, [rcx+1]
+    cmp r11, rbx
+    jae .answer
+    movzx r11d, word [rsi+rcx*2+2]
+    and r11d, MASKBIT - 1
+    cmp r11d, TOK_END
+    jne .answer
+    test r8, r8
+    cmovns rdx, r8
+    add rcx, 2
+    inc qword [nempty]
+    mov r8, -1
+    jmp .t
+.answer:
+    mov r8, -1
+.put:
+    mov [r9+rdx*2], ax
+    inc rcx
+    inc rdx
+    jmp .t
+.done:
+    mov rsi, r9
+    mov rbx, rdx
+    mov qword [changed], 1
+    add rsp, 40
+    ret
+
 ; the replies in the conversation at rsi, rdx tokens. r8 = targets in the ones
-; short enough, r9 = how many are over maxreply. ecx = 1 also unmasks those
+; that stay, r9 = how many are over maxreply, [rcut] = how many are cut off.
+; ecx = 1 also unmasks both kinds
 replies:
+    mov qword [rcut], 0
     xor r8d, r8d
     xor r9d, r9d
     xor r10d, r10d              ; length of the reply we're in
@@ -468,10 +610,39 @@ replies:
     cmp eax, TOK_END | MASKBIT
     jne .t
     cmp qword [maxreply], 0
-    je .other
+    je .short
     cmp r10, [maxreply]
-    jbe .other
+    jbe .short
     inc r9
+    jmp .unmask
+.short:
+    cmp qword [cutmin], 0
+    je .other
+    cmp r10, [cutmin]
+    jb .other
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 40
+    mov rax, r11
+    sub rax, r10
+    lea rcx, [rsi+rax*2]
+    lea rdx, [r10-1]            ; all but the <|end|>
+    call cutoff
+    add rsp, 40
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    test eax, eax
+    jz .other
+    inc qword [rcut]
+.unmask:
     test ecx, ecx
     jz .skip
     mov rax, r11
@@ -489,6 +660,292 @@ replies:
     jmp .t
 .done:
     add r8, r10
+    ret
+
+; rcx = a reply's tokens, rdx = how many. eax = 1 if it stops mid sentence: it
+; ends on a letter or on , : ( [ { - / & , its last line isn't a list item, heading,
+; table row, hashtags, a link or maths, and either that's a comma on a line of 20
+; bytes or more, or the line has 80 and it ends on a colon or there's a finished
+; sentence shortly before. the lengths are what keeps sign-offs and lists out
+cutoff:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    ; decode from the back until there's plenty
+    mov r12, rcx
+    mov r13, rdx
+    mov ebx, TAIL               ; where the text starts in tail
+.dec:
+    test r13, r13
+    jz .got
+    cmp ebx, TAIL - 1024
+    jbe .got
+    dec r13
+    movzx ecx, word [r12+r13*2]
+    call tok_bytes
+    cmp edx, ebx
+    ja .got
+    sub ebx, edx
+    lea rdi, [tail]
+    add rdi, rbx
+    mov rsi, rax
+    mov ecx, edx
+    rep movsb
+    jmp .dec
+.got:
+    mov eax, TAIL - 1024
+    cmp ebx, eax
+    cmovb ebx, eax
+    lea rsi, [tail]
+    add rsi, rbx                ; the text
+    mov ecx, TAIL
+    sub ecx, ebx                ; and its length
+.trim:
+    test ecx, ecx
+    jz .no
+    mov al, [rsi+rcx-1]
+    cmp al, ' '
+    je .t1
+    cmp al, 9
+    je .t1
+    cmp al, 13
+    je .t1
+    cmp al, 10
+    jne .last
+.t1:
+    dec ecx
+    jmp .trim
+.last:
+    cmp al, 0x80
+    jae .wide
+    mov edx, eax
+    or edx, 0x20
+    sub edx, 'a'
+    cmp dl, 26
+    jb .open
+    lea rdi, [s_open]
+    xor edx, edx
+.p:
+    cmp al, [rdi+rdx]
+    je .open
+    inc edx
+    cmp edx, 8
+    jb .p
+    jmp .no
+.wide:
+    ; the last character's code point: letters of the big scripts and the dashes
+    mov edx, ecx
+.lead:
+    dec edx
+    js .no
+    movzx eax, byte [rsi+rdx]
+    mov r8d, eax
+    and r8d, 0xc0
+    cmp r8d, 0x80
+    je .lead
+    mov r9d, ecx
+    sub r9d, edx                ; bytes
+    cmp r9d, 2
+    jne .three
+    and eax, 0x1f
+    shl eax, 6
+    movzx r8d, byte [rsi+rdx+1]
+    and r8d, 0x3f
+    or eax, r8d
+    cmp eax, 0xd7
+    je .no
+    cmp eax, 0xf7
+    je .no
+    sub eax, 0xc0
+    cmp eax, 0x530 - 0xc0       ; latin, greek, cyrillic
+    jb .open
+    jmp .no
+.three:
+    cmp r9d, 3
+    jne .no
+    and eax, 0x0f
+    shl eax, 6
+    movzx r8d, byte [rsi+rdx+1]
+    and r8d, 0x3f
+    or eax, r8d
+    shl eax, 6
+    movzx r8d, byte [rsi+rdx+2]
+    and r8d, 0x3f
+    or eax, r8d
+    cmp eax, 0x2013
+    je .open
+    cmp eax, 0x2014
+    je .open
+    mov r8d, eax
+    sub r8d, 0x3040             ; kana
+    cmp r8d, 0x100 - 0x40
+    jb .open
+    mov r8d, eax
+    sub r8d, 0x4e00             ; cjk
+    cmp r8d, 0xa000 - 0x4e00
+    jb .open
+    sub eax, 0xac00             ; hangul
+    cmp eax, 0xd7a4 - 0xac00
+    jae .no
+.open:
+    ; the last line: [rdi, rsi+rcx)
+    mov edx, ecx
+.nl:
+    test edx, edx
+    jz .line
+    cmp byte [rsi+rdx-1], 10
+    je .line
+    dec edx
+    jmp .nl
+.line:
+    lea rdi, [rsi+rdx]
+    lea r8, [rsi+rcx]           ; end
+    mov r9, rdi
+.ws:
+    cmp r9, r8
+    jae .no
+    mov al, [r9]
+    cmp al, ' '
+    je .w1
+    cmp al, 9
+    je .w1
+    cmp al, 13
+    jne .mark
+.w1:
+    inc r9
+    jmp .ws
+.mark:
+    cmp al, '-'
+    je .no
+    cmp al, '*'
+    je .no
+    cmp al, '+'
+    je .no
+    cmp al, '#'
+    je .no
+    cmp al, '|'
+    je .no
+    cmp al, '>'
+    je .no
+    cmp al, 0xe2                ; a bullet
+    jne .num
+    lea rax, [r9+2]
+    cmp rax, r8
+    jae .scan
+    cmp word [r9+1], 0xa280
+    je .no
+    jmp .scan
+.num:
+    sub al, '0'
+    cmp al, 9
+    ja .scan
+.digits:
+    inc r9
+    cmp r9, r8
+    jae .scan
+    mov al, [r9]
+    cmp al, '.'
+    je .no
+    cmp al, ')'
+    je .no
+    sub al, '0'
+    cmp al, 9
+    jbe .digits
+.scan:
+    mov r9, rdi
+.c:
+    cmp r9, r8
+    jae .clean
+    mov al, [r9]
+    cmp al, '#'
+    je .no
+    cmp al, '@'
+    je .no
+    cmp al, '='
+    je .no
+    mov r10, r8
+    sub r10, r9                 ; bytes left
+    cmp r10, 4
+    jb .c1
+    mov eax, [r9]
+    cmp eax, [s_www]
+    je .no
+    cmp eax, [s_http]
+    jne .c1
+    cmp r10, 5
+    jb .c1
+    cmp byte [r9+4], ':'
+    je .no
+    cmp r10, 6
+    jb .c1
+    cmp word [r9+4], 's:'
+    je .no
+.c1:
+    inc r9
+    jmp .c
+.clean:
+    mov r9, r8
+    sub r9, rdi                 ; line length
+    cmp byte [r8-1], ','
+    jne .long
+    cmp r9, 20
+    jae .yes
+.long:
+    cmp r9, 80
+    jb .no
+    cmp byte [r8-1], ':'
+    je .yes
+    ; a . ! ? then closing marks then a space, in the last 600 bytes
+    mov r9, r8
+    sub r9, 600
+    cmp r9, rsi
+    cmovb r9, rsi
+.s:
+    cmp r9, r8
+    jae .no
+    mov al, [r9]
+    inc r9
+    cmp al, '.'
+    je .end
+    cmp al, '!'
+    je .end
+    cmp al, '?'
+    jne .s
+.end:
+    mov r10, r9
+.q:
+    cmp r10, r8
+    jae .no
+    mov al, [r10]
+    inc r10
+    cmp al, ' '
+    je .yes
+    cmp al, 10
+    je .yes
+    lea r11, [s_close]
+    xor edx, edx
+.q1:
+    cmp al, [r11+rdx]
+    je .q
+    inc edx
+    cmp edx, 5
+    jb .q1
+    jmp .s
+.yes:
+    mov eax, 1
+    jmp .ret
+.no:
+    xor eax, eax
+.ret:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; shuffles the pool and strings it into chats: 1 to JOIN conversations each,
@@ -869,8 +1326,28 @@ report:
     say " tokens: "
     mov rcx, [nlong]
     call print_dec
-    say " kept as context only", 13, 10
+    say " kept as context only, "
+    mov rcx, [nlonggone]
+    call print_dec
+    say " dropped with their conversation", 13, 10
 .noml:
+    cmp qword [cutmin], 0
+    je .nocut
+    say "  replies cut off mid sentence: "
+    mov rcx, [ncutoff]
+    call print_dec
+    say " kept as context only, "
+    mov rcx, [ncutgone]
+    call print_dec
+    say " dropped with their conversation", 13, 10
+.nocut:
+    cmp qword [noempty], 0
+    je .noemp
+    say "  empty replies taken out, with their questions: "
+    mov rcx, [nempty]
+    call print_dec
+    say 13, 10
+.noemp:
     cmp qword [nnone], 0
     je .nonone
     say "  "

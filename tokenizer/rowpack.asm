@@ -1,4 +1,4 @@
-; rowpack <out prefix> <in.tok> [...] [ctx=2048] [seed=1] [look=1000] [max=0] [crop=short]
+; rowpack <out prefix> <in.tok> [...] [ctx=2048] [seed=1] [look=1000] [max=0] [crop=short] [val=]
 ; pretraining rows that all start on a document. every row is exactly ctx+1 tokens
 ; (ctx targets, the row's own last token is the last one). it takes the longest
 ; document in the look-ahead window that still fits, whole, until none does, then
@@ -11,14 +11,24 @@
 ; the seed only decides the order of the rows inside a file.
 ; an unfinished row at the very end is left out (padding would be trained on).
 ; max=: stop at that many tokens. inputs may be wildcards. they're plain .tok
-; files (mixtok's output is fine), keep the val shard out of them
+; files (mixtok's output is fine).
+; validation text must stay out, the trainer can't see inside packed files. a
+; wildcard like datasets\fineweb\*.tok picks it up, so use one that doesn't
+; (datasets\dedup\fw_*.tok, or datasets\fineweb\shard_00*.tok). val_clean.tok and
+; shard_01822.tok are refused by name, val= names one more (* and ? work, only
+; the file name counts, a folder is refused)
+; pieces are written as .part with TF_PART in the header. once they're all there
+; they get their real names, and only after the last rename is the flag taken
+; out. renaming many files isn't atomic, the flag is what makes a run stopped in
+; there show: the trainer checks every header at the start and refuses it. old
+; <prefix>_N.part files are deleted
 ; uses: tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
 %include "tokenizer/tok.inc"
 
-extern ExitProcess
+extern ExitProcess, GetFileAttributesA
 
 MAXF     equ 4096
 NAMES    equ MAXF * 300
@@ -27,12 +37,18 @@ MAXCTX   equ 1 << 20
 MAXWIN   equ 1 << 28            ; look * ctx
 
 section .rdata
-usage    db "usage: rowpack <out prefix> <in.tok> [...] [ctx=2048] [seed=1] [look=1000] [max=0] [crop=short|next]", 13, 10, 0
+usage    db "usage: rowpack <out prefix> <in.tok> [...] [ctx=2048] [seed=1] [look=1000] [max=0] [crop=short|next] [val=]", 13, 10, 0
 k_ctx    db "ctx", 0
+k_known  db "ctx", 0, "seed", 0, "look", 0, "max", 0, "crop", 0, "val", 0, 0
+e_unknown db "error: unknown option: ", 0
 k_seed   db "seed", 0
 k_look   db "look", 0
 k_max    db "max", 0
 k_crop   db "crop", 0
+k_val    db "val", 0
+v_clean  db "val_clean.tok", 0
+v_shard  db "shard_01822.tok", 0
+e_val    db "that's validation text, leave it out: ", 0
 d_next   db "next", 0
 d_short  db "short", 0
 e_crop   db "crop is next or short", 0
@@ -45,9 +61,12 @@ e_hash   db "made with a different tokenizer than the files before it: ", 0
 e_range  db "token id out of range in ", 0
 e_args   db "ctx has to be 2 to 1m, look at least 1, and look x ctx under 256m", 0
 e_write  db "couldn't write the output", 0
+e_folder db "val= takes a file name or a pattern, not a folder", 0
 e_there  db "there's already output under that prefix, delete it or pick another", 0
 s_ext    db ".tok", 0
-s_first  db "_000.tok", 0
+s_part   db ".part", 0
+s_any    db "_*.tok", 0
+s_parts  db "_*.part", 0
 align 8
 c_100    dq 100.0
 c_1e6    dq 1.0e6
@@ -81,6 +100,9 @@ rpp      resq 1                 ; rows per piece
 nrow     resq 1                 ; rows in this one
 pdocs    resq 1                 ; documents in it
 piece    resq 1
+named    resq 1                 ; pieces that have their real name
+outh     resq 1                 ; the piece being written, 0 = none
+valname  resq 1                 ; val=, 0 = none
 rng      resb RNG_SIZE
 
 ; the open row, added to the totals only if it gets finished
@@ -101,6 +123,8 @@ t_empty  resq 1
 t_stray  resq 1                 ; tokens before a file's first <|bos|>
 t0       resq 1
 path     resb 1024
+path2    resb 1024
+header   resb TF_SIZE
 
 section .text
 
@@ -110,6 +134,11 @@ start:
     call lib_init
     call time_now
     mov [t0], rax
+    cmp qword [argc], 2
+    jb .first
+    mov rcx, [argv+8]
+    call backslash
+.first:
     ; files first: cfg_args writes over the '=' of the options
     mov esi, 2
 .arg:
@@ -128,6 +157,8 @@ start:
     jmp .eq
 .file:
     mov rcx, rdi
+    call backslash              ; file_find only splits on those
+    mov rcx, rdi
     call add_files
 .nexta:
     inc rsi
@@ -141,6 +172,14 @@ start:
     call ExitProcess
 .go:
     call cfg_args
+    lea rcx, [k_known]
+    call cfg_unknown
+    test rax, rax
+    jz .known
+    lea rcx, [e_unknown]
+    mov rdx, rax
+    call cfg_refuse
+.known:
     lea rcx, [k_ctx]
     mov edx, 2048
     call cfg_int
@@ -173,6 +212,26 @@ start:
     jne .badcrop
     mov qword [shortest], 1
 .cropok:
+    lea rcx, [k_val]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz .noval
+    mov rbx, rax
+    mov rcx, rax
+    call backslash
+    mov rcx, rbx
+    call basename
+    mov [valname], rax
+    cmp byte [rax], 0
+    je .folder
+    mov rcx, rbx
+    call GetFileAttributesA
+    cmp eax, -1                 ; no such thing, patterns land here too
+    je .noval
+    test al, 0x10               ; FILE_ATTRIBUTE_DIRECTORY
+    jnz .folder
+.noval:
 
     mov rax, [ctx]
     lea rcx, [rax+1]
@@ -197,30 +256,42 @@ start:
     jae .checked
     lea rax, [files]
     mov rcx, [rax+rbx*8]
+    call not_val
+    lea rax, [files]
+    mov rcx, [rax+rbx*8]
     call open_tok
     mov rcx, rax
     call file_unmap
     inc rbx
     jmp .chk
 .checked:
-    ; old pieces with higher numbers would stay behind and get trained on too
+    ; any old piece would get trained on along with the new ones
     lea rcx, [path]
     mov rdx, [argv+8]
     call fmt_str
     mov rcx, rax
-    lea rdx, [s_first]
+    lea rdx, [s_any]
     call fmt_str
     mov byte [rax], 0
+    mov ecx, NAMES
+    call mem_alloc
     lea rcx, [path]
-    call file_exists
-    test eax, eax
+    mov rdx, rax
+    mov r8d, NAMES
+    call file_find
+    test rax, rax
     jz .clear
     lea rcx, [e_there]
     call fatal
 .clear:
+    call old_parts
+    lea rax, [cleanup]
+    mov [fatal_fn], rax
     call alloc
     call pack
     call finish_piece
+    call name_pieces
+    call unmark
     call report
     xor ecx, ecx
     call ExitProcess
@@ -230,6 +301,340 @@ start:
 .badcrop:
     lea rcx, [e_crop]
     call fatal
+.folder:
+    lea rcx, [e_folder]
+    call fatal
+
+; deletes <prefix>_<digits>.part left by a stopped run. only digits, so another
+; prefix that starts the same keeps its files
+old_parts:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    lea rcx, [path]
+    mov rdx, [argv+8]
+    call fmt_str
+    lea r13, [path]
+    neg r13
+    add r13, rax                ; prefix length
+    mov rcx, rax
+    lea rdx, [s_parts]
+    call fmt_str
+    mov byte [rax], 0
+    mov ecx, NAMES
+    call mem_alloc
+    lea rcx, [path]
+    mov rdx, rax
+    mov r8d, NAMES
+    call file_find
+    mov rbx, rax
+    mov rsi, rdx
+    xor edi, edi
+.f:
+    cmp rdi, rbx
+    jae .done
+    mov r12, [rsi+rdi*8]
+    inc rdi
+    lea rax, [r12+r13]
+    cmp byte [rax], '_'
+    jne .f
+    inc rax
+    mov rdx, rax
+.d:
+    mov cl, [rax]
+    sub cl, '0'
+    cmp cl, 9
+    ja .ext
+    inc rax
+    jmp .d
+.ext:
+    cmp rax, rdx
+    je .f                       ; no digits
+    mov rcx, rax
+    lea rdx, [s_part]
+    call match
+    test eax, eax
+    jz .f
+    mov rcx, r12
+    call file_delete
+    jmp .f
+.done:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; all the pieces are in place, TF_PART comes out of their headers
+unmark:
+    push rbx
+    sub rsp, 32
+    xor ebx, ebx
+.p:
+    cmp rbx, [piece]
+    jae .done
+    lea rcx, [path]
+    mov rdx, rbx
+    lea r8, [s_ext]
+    call piece_path
+    lea rcx, [path]
+    call file_map
+    test rax, rax
+    jz .bad
+    xor ecx, ecx
+    lea r8, [header]
+.h:
+    mov rdx, [rax+rcx*8]
+    mov [r8+rcx*8], rdx
+    inc ecx
+    cmp ecx, TF_SIZE / 8
+    jb .h
+    mov rcx, rax
+    call file_unmap
+    and qword [header+TF_FLAGS], ~TF_PART
+    lea rcx, [path]
+    call file_edit
+    cmp rax, -1
+    je .bad
+    mov [outh], rax
+    mov rcx, rax
+    lea rdx, [header]
+    mov r8d, TF_SIZE
+    call file_write
+    test eax, eax
+    jz .bad
+    mov rcx, [outh]
+    call file_close
+    mov qword [outh], 0
+    inc rbx
+    jmp .p
+.done:
+    add rsp, 32
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_write]
+    call fatal
+
+; rcx = a path. forward slashes become backslashes, in place
+backslash:
+    mov al, [rcx]
+    test al, al
+    jz .done
+    cmp al, '/'
+    jne .next
+    mov byte [rcx], '\'
+.next:
+    inc rcx
+    jmp backslash
+.done:
+    ret
+
+; rcx = a path. rax = where its file name starts
+basename:
+    mov rax, rcx
+.c:
+    mov dl, [rcx]
+    test dl, dl
+    jz .done
+    inc rcx
+    cmp dl, '\'
+    je .cut
+    cmp dl, ':'
+    jne .c
+.cut:
+    mov rax, rcx
+    jmp .c
+.done:
+    ret
+
+; rcx = name, rdx = pattern with * and ?. eax = 1 if they match, case ignored
+match:
+    xor r8d, r8d                ; the last *, and where its part of the name ends
+    xor r9d, r9d
+.m:
+    mov al, [rcx]
+    mov r10b, [rdx]
+    cmp r10b, '*'
+    jne .one
+    inc rdx
+    mov r8, rdx
+    mov r9, rcx
+    jmp .m
+.one:
+    test al, al
+    jz .end
+    cmp r10b, '?'
+    je .step
+    mov r11b, al
+    cmp r11b, 'A'
+    jb .l1
+    cmp r11b, 'Z'
+    ja .l1
+    or r11b, 0x20
+.l1:
+    cmp r10b, 'A'
+    jb .l2
+    cmp r10b, 'Z'
+    ja .l2
+    or r10b, 0x20
+.l2:
+    cmp r11b, r10b
+    jne .back
+.step:
+    inc rcx
+    inc rdx
+    jmp .m
+.back:
+    ; let the * take one more
+    test r8, r8
+    jz .no
+    inc r9
+    mov rcx, r9
+    mov rdx, r8
+    jmp .m
+.end:
+    test r10b, r10b
+    jnz .no
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; rcx = an input path. dies if it looks like validation text
+not_val:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rbx, rcx
+    call basename
+    mov rsi, rax
+    mov rcx, rax
+    lea rdx, [v_clean]
+    call match
+    test eax, eax
+    jnz .bad
+    mov rcx, rsi
+    lea rdx, [v_shard]
+    call match
+    test eax, eax
+    jnz .bad
+    mov rdx, [valname]
+    test rdx, rdx
+    jz .ok
+    mov rcx, rsi
+    call match
+    test eax, eax
+    jnz .bad
+.ok:
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_val]
+    call print_z
+    mov rcx, rbx
+    call fatal
+
+; rcx = dst, rdx = piece number, r8 = extension. <prefix>_NNN<ext>
+piece_path:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rbx, rcx
+    mov rsi, rdx
+    mov rdi, r8
+    mov rdx, [argv+8]
+    call fmt_str
+    mov byte [rax], '_'
+    lea rcx, [rax+1]
+    mov rdx, rsi
+    mov r8d, 3
+    call fmt_dec0
+    mov rcx, rax
+    mov rdx, rdi
+    call fmt_str
+    mov byte [rax], 0
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; every piece is complete, .part -> .tok
+name_pieces:
+    sub rsp, 40
+.p:
+    mov rax, [named]
+    cmp rax, [piece]
+    jae .done
+    lea rcx, [path2]
+    mov rdx, rax
+    lea r8, [s_part]
+    call piece_path
+    lea rcx, [path]
+    mov rdx, [named]
+    lea r8, [s_ext]
+    call piece_path
+    lea rcx, [path2]
+    lea rdx, [path]
+    call file_replace
+    test eax, eax
+    jz .bad
+    say "  wrote "
+    lea rcx, [path]
+    call print_z
+    say 13, 10
+    inc qword [named]
+    jmp .p
+.done:
+    add rsp, 40
+    ret
+.bad:
+    lea rcx, [e_write]
+    call fatal
+
+; fatal_fn once we've started writing: take back whatever this run made
+cleanup:
+    push rbx
+    sub rsp, 32
+    mov rcx, [outh]
+    test rcx, rcx
+    jz .closed
+    call file_close
+    mov qword [outh], 0
+.closed:
+    xor ebx, ebx
+.p:
+    lea rcx, [path]
+    mov rdx, rbx
+    lea r8, [s_part]
+    call piece_path
+    lea rcx, [path]
+    call file_delete
+    cmp rbx, [named]
+    jae .n
+    lea rcx, [path]
+    mov rdx, rbx
+    lea r8, [s_ext]
+    call piece_path
+    lea rcx, [path]
+    call file_delete
+.n:
+    inc rbx
+    cmp rbx, [piece]
+    jbe .p
+    add rsp, 32
+    pop rbx
+    ret
 
 ; rcx = a path or wildcard. adds what it matches to files
 add_files:
@@ -655,7 +1060,7 @@ shuffle:
     pop rbx
     ret
 
-; writes the piece as <prefix>_NNN.tok
+; writes the piece as <prefix>_NNN.part, name_pieces renames it
 finish_piece:
     push rbx
     push rsi
@@ -674,7 +1079,7 @@ finish_piece:
     mov rax, [nrow]
     imul rax, [rowlen]
     mov [rbx+TF_NTOK], rax
-    mov qword [rbx+TF_FLAGS], TF_DISJ
+    mov qword [rbx+TF_FLAGS], TF_DISJ | TF_PART
     mov rax, [pdocs]
     mov [rbx+TF_NDOCS], rax
     mov qword [rbx+TF_VOCAB], VOCAB
@@ -683,22 +1088,14 @@ finish_piece:
     mov rax, [ctx]
     mov [rbx+TF_BLOCK], rax
     lea rcx, [path]
-    mov rdx, [argv+8]
-    call fmt_str
-    mov byte [rax], '_'
-    lea rcx, [rax+1]
     mov rdx, [piece]
-    mov r8d, 3
-    call fmt_dec0
-    mov rcx, rax
-    lea rdx, [s_ext]
-    call fmt_str
-    mov byte [rax], 0
+    lea r8, [s_part]
+    call piece_path
     lea rcx, [path]
     call file_create
     cmp rax, -1
     je .bad
-    mov rsi, rax
+    mov [outh], rax
     mov rcx, rax
     mov rdx, rbx
     mov r8, [rbx+TF_NTOK]
@@ -706,12 +1103,9 @@ finish_piece:
     call file_write
     test eax, eax
     jz .bad
-    mov rcx, rsi
+    mov rcx, [outh]
     call file_close
-    say "  wrote "
-    lea rcx, [path]
-    call print_z
-    say 13, 10
+    mov qword [outh], 0
     inc qword [piece]
     mov qword [nrow], 0
     mov qword [pdocs], 0

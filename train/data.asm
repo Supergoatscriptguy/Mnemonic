@@ -20,6 +20,8 @@ e_none   db "no .tok files match the data pattern", 0
 e_tok    db "not a .tok file for this vocab: ", 0
 e_short  db "the val file is too short for val_batches", 0
 e_block  db "packed for a different ctx: ", 0
+e_cut    db "the file is shorter than its header says (cut short?): ", 0
+e_part   db "rowpack didn't finish this set, delete it and pack again: ", 0
 
 section .bss
 alignb 8
@@ -91,6 +93,14 @@ ld_init:
     lea rcx, [e_none]
     call fatal
 .have:
+    ; every header gets checked now, not hours in when the reader gets there
+    xor esi, esi
+.check:
+    mov rcx, rsi
+    call use
+    inc rsi
+    cmp rsi, rbx
+    jb .check
     xor eax, eax
     mov [ld_file], rax
     mov [ld_off], rax
@@ -133,6 +143,8 @@ mapfile:
     call file_map
     test rax, rax
     jz .bad
+    cmp rdx, TF_SIZE
+    jb .bad
     mov [base], rax
     mov rcx, TF_MAGIC_V
     cmp [rax+TF_MAGIC], rcx
@@ -141,7 +153,13 @@ mapfile:
     jne .bad
     mov rcx, [rax+TF_NTOK]
     mov [ntok], rcx
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp rcx, rdx
+    ja .cut
     mov rcx, [rax+TF_FLAGS]
+    test ecx, TF_PART
+    jnz .part
     mov edx, ecx
     and ecx, 1
     mov [ld_chat], rcx
@@ -161,6 +179,16 @@ mapfile:
     add rsp, 32
     pop rbx
     ret
+.part:
+    lea rcx, [e_part]
+    call print_z
+    mov rcx, rbx
+    call fatal
+.cut:
+    lea rcx, [e_cut]
+    call print_z
+    mov rcx, rbx
+    call fatal
 .block:
     lea rcx, [e_block]
     call print_z
