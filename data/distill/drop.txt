@@ -149,3 +149,14 @@ i'm muse
 i am muse
 openai
 chatgpt
+# receipts and definitions where a reply belongs
+<i have noted
+<have noted that
+<i have recorded
+<i have stored
+<i have saved
+<noted that information
+<that information
+<this information
+<is a name for
+<is a specific

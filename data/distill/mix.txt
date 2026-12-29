@@ -7,6 +7,7 @@ Kind of chat: a bit of USER's life, then questions about a general subject, then
 The fact, unrelated to the text: {pick {name}, someone USER knows|{name}, a pet of USER's|the number {number}, with some meaning in USER's life|{thing}, which USER has, uses, does or visits|{thing}, with an opinion of USER's about it}.
 
 USER message 1: one sentence in the first person about USER's life, with "{fact}" in it. It isn't addressed to anyone by name.
+ASSISTANT's reply to message 1: a reaction as to any other statement about USER's life, with no sign that "{fact}" will matter later.
 USER messages 2 to {before}: the general subject behind the text, the kind of subject that has its own encyclopedia page. The first of them is a simple question that would make sense without the text, the others depend on ASSISTANT's latest answer. "{fact}" doesn't occur in these messages, and not in ASSISTANT's answers to them either.
 USER message {turns}, the last: one question to which "{fact}" is the answer. USER lost track of it and asks for it by way of another word from message 1. "{fact}" itself is what's missing, so it doesn't occur in this message.
 Last ASSISTANT message: one normal sentence with "{fact}" in it.
