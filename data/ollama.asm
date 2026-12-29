@@ -8,7 +8,7 @@ bits 64
 %include "data/docs.inc"
 %include "data/ollama.inc"
 
-extern json_key, json_text, json_quote
+extern json_key, json_skip, json_text, json_quote
 extern WinHttpOpen, WinHttpConnect, WinHttpOpenRequest, WinHttpSendRequest, WinHttpSetTimeouts
 extern WinHttpSetOption, WinHttpReceiveResponse, WinHttpQueryHeaders, WinHttpReadData, WinHttpCloseHandle
 extern GetLastError
@@ -23,6 +23,7 @@ p_chat   dw __?utf16?__("/api/chat"), 0
 p_ver    dw __?utf16?__("/api/version"), 0
 p_comp   dw __?utf16?__("/v1/chat/completions"), 0
 p_mods   dw __?utf16?__("/v1/models"), 0
+p_show   dw __?utf16?__("/api/show"), 0
 ctype    dw __?utf16?__("Content-Type: application/json"), 0
 s_true   db "true", 0
 s_false  db "false", 0
@@ -44,6 +45,14 @@ j_reas   db "reasoning_content", 0
 j_reas2  db "reasoning", 0
 j_err    db "error", 0
 j_det    db "detail", 0
+j_info   db "model_info", 0
+j_arch   db "general.architecture", 0
+j_clen   db ".context_length", 0
+j_data   db "data", 0
+j_id     db "id", 0
+j_mlen   db "max_model_len", 0
+j_meta   db "meta", 0
+j_nctx   db "n_ctx", 0
 align 8
 roles    dq r_sys, r_user, r_asst
 
@@ -246,22 +255,15 @@ ollama_body:
     cmp rax, OL_BODYCAP
     ja .big
     mov rdi, [rbx+OL_BODY]
-    emit '{"model":"'
-    mov rdx, [rbx+OL_MODEL]
-    mov r8, rdx
-.len:
-    inc r8
-    cmp byte [r8-1], 0
-    jne .len
-    dec r8
-    sub r8, rdx
-    mov rcx, rdi
-    call json_quote
-    mov rdi, rax
-    emit '","stream":false'
+    call named
+    emit ',"stream":false'
     cmp r13, API_OPENAI
     je .openai
     emit ',"keep_alive":"15m"'
+    cmp qword [rbx+OL_WHOLE], 0
+    je .think
+    emit ',"truncate":false,"shift":false'
+.think:
     mov r12, [rbx+OL_THINK]
     test r12, r12
     jz .opts
@@ -365,6 +367,26 @@ ollama_body:
     pop rbx
     ret
 
+; {"model":"..." at rdi, for the request rbx
+named:
+    sub rsp, 40
+    emit '{"model":"'
+    mov rdx, [rbx+OL_MODEL]
+    mov r8, rdx
+.len:
+    inc r8
+    cmp byte [r8-1], 0
+    jne .len
+    dec r8
+    sub r8, rdx
+    mov rcx, rdi
+    call json_quote
+    mov rdi, rax
+    mov byte [rdi], '"'
+    inc rdi
+    add rsp, 40
+    ret
+
 ; zf set if the strings at rcx and rdx are the same
 streq:
     mov al, [rcx]
@@ -386,24 +408,15 @@ ollama_chat:
     sub rsp, 40
     mov rsi, rcx
     mov rbx, rdx
-    mov rax, [rbx+OL_THOUGHT]
-    mov word [rax], 0           ; both of them empty
-    inc rax
-    mov [rbx+OL_TEXT], rax
-    xor eax, eax
-    mov [rbx+OL_TLEN], rax
-    mov [rbx+OL_HLEN], rax
-    mov [rbx+OL_NTOK], rax
-    mov [rbx+OL_NPROMPT], rax
-    mov [rbx+OL_ENDED], rax
-    mov [rbx+OL_STATUS], rax
-    mov [rbx+OL_RLEN], rax
+    call forget
+    mov qword [rbx+OL_RLEN], 0
     call ollama_body            ; rcx and rdx are still what we got
     test rax, rax
     jz .bad
     mov [rbx+OL_RLEN], rax      ; http wants to know
     mov rcx, rsi
     mov rdx, rbx
+    xor r8d, r8d
     call http
     cmp eax, OE_HTTP
     je .no
@@ -420,6 +433,153 @@ ollama_chat:
     mov eax, OE_BAD
 .done:
     add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rbx = request. clears what came back the last time, only touches rax
+forget:
+    mov rax, [rbx+OL_THOUGHT]
+    mov word [rax], 0           ; both of them empty
+    inc rax
+    mov [rbx+OL_TEXT], rax
+    xor eax, eax
+    mov [rbx+OL_TLEN], rax
+    mov [rbx+OL_HLEN], rax
+    mov [rbx+OL_NTOK], rax
+    mov [rbx+OL_NPROMPT], rax
+    mov [rbx+OL_ENDED], rax
+    mov [rbx+OL_STATUS], rax
+    ret
+
+; for what isn't a chat. rcx = connection, rdx = request with its json in OL_BODY and the length
+; of that in OL_RLEN (0 = a GET), r8 = the path in utf-16. the answer stays in OL_RAW as it came,
+; OL_RLEN bytes. eax = OE_ code, with OE_HTTP the server's words are in OL_TEXT as usual
+global ollama_post
+ollama_post:
+    push rbx
+    sub rsp, 32
+    mov rbx, rdx
+    call forget
+    call http
+    cmp eax, OE_HTTP
+    jne .done
+    call complaint
+    mov eax, OE_HTTP
+.done:
+    add rsp, 32
+    pop rbx
+    ret
+
+; rcx = connection, rdx = request with OL_MODEL. asks how long that model's context is: ollama
+; knows it from the model file, vllm and llama.cpp say what they were started with.
+; eax = OE_ code, rdx = tokens, 0 = it didn't say
+global ollama_ctx
+ollama_ctx:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    sub rsp, 40
+    mov rbx, rdx
+    mov r12, rcx
+    cmp qword [rcx+OC_API], API_OPENAI
+    je .list
+    mov rdi, [rbx+OL_BODY]
+    call named
+    mov byte [rdi], '}'
+    inc rdi
+    sub rdi, [rbx+OL_BODY]
+    mov [rbx+OL_RLEN], rdi
+    mov rcx, r12
+    mov rdx, rbx
+    lea r8, [p_show]
+    call ollama_post
+    test eax, eax
+    jnz .done
+    mov rcx, [rbx+OL_RAW]
+    lea rdx, [j_info]
+    call json_key
+    test rax, rax
+    jz .quiet
+    mov rsi, rax
+    ; it's under "llama.context_length", with the name of its architecture
+    mov rcx, rax
+    lea rdx, [j_arch]
+    call json_key
+    test rax, rax
+    jz .quiet
+    mov rcx, [rbx+OL_BODY]
+    mov rdx, rax
+    call json_text
+    mov rcx, rax
+    lea rdx, [j_clen]
+    call fmt_str
+    mov byte [rax], 0
+    mov rcx, rsi
+    mov rdx, [rbx+OL_BODY]
+    call number
+    jmp .got
+.list:
+    mov qword [rbx+OL_RLEN], 0
+    lea r8, [p_mods]
+    call ollama_post
+    test eax, eax
+    jnz .done
+    mov rcx, [rbx+OL_RAW]
+    lea rdx, [j_data]
+    call json_key
+    test rax, rax
+    jz .quiet
+    mov rsi, rax
+.next:
+    inc rsi                     ; the [ or a comma
+    cmp byte [rsi], ' '
+    je .next
+    cmp byte [rsi], '{'
+    jne .quiet
+    mov rcx, rsi
+    lea rdx, [j_id]
+    call json_key
+    test rax, rax
+    jz .other
+    mov rcx, [rbx+OL_BODY]
+    mov rdx, rax
+    call json_text
+    mov rcx, [rbx+OL_BODY]
+    mov rdx, [rbx+OL_MODEL]
+    call streq
+    je .this
+.other:
+    mov rcx, rsi
+    call json_skip
+    mov rsi, rax
+    cmp byte [rsi], ','
+    je .next
+.quiet:
+    xor eax, eax
+    jmp .got
+.this:
+    mov rcx, rsi
+    lea rdx, [j_mlen]
+    call number
+    test rax, rax
+    jnz .got
+    mov rcx, rsi
+    lea rdx, [j_meta]
+    call json_key
+    test rax, rax
+    jz .got
+    mov rcx, rax
+    lea rdx, [j_nctx]
+    call number
+.got:
+    mov rdx, rax
+    xor eax, eax
+.done:
+    add rsp, 40
+    pop r12
+    pop rdi
     pop rsi
     pop rbx
     ret
@@ -475,8 +635,8 @@ ollama_cancel:
     ret
 
 ; rcx = connection, rdx = request with its body written and the length in OL_RLEN, or 0
-; to only see if there's an answer. eax = OE_ code. winhttp keeps the tcp connection
-; open for the next one by itself
+; to only see if there's an answer. r8 = path, 0 = the one for chats. eax = OE_ code.
+; winhttp keeps the tcp connection open for the next one by itself
 http:
     push rbx
     push rsi
@@ -498,9 +658,16 @@ http:
     cmp qword [rbx+OL_WAIT], 0
     cmovne r13, [rbx+OL_WAIT]
     lea rdx, [v_post]
+    test r8, r8
+    jnz .given
     lea r8, [p_chat]
     lea rax, [p_comp]
     jmp .open
+.given:
+    test r14, r14
+    jnz .path
+    lea rdx, [v_get]
+    jmp .path
 .probe:
     mov r13d, 10000
     lea rdx, [v_get]
@@ -509,6 +676,7 @@ http:
 .open:
     cmp rsi, API_OPENAI
     cmove r8, rax
+.path:
     xor r9d, r9d
     mov qword [rsp+32], 0
     mov qword [rsp+40], 0

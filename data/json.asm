@@ -307,3 +307,119 @@ json_quote:
     pop rdi
     pop rsi
     ret
+
+; the same, but nothing gets lost: control characters are escaped too, and bytes that aren't
+; utf-8 come out as u+fffd, llama.cpp doesn't take anything with those in it. up to 6 times as long
+global json_exact
+json_exact:
+    push rsi
+    push rdi
+    mov rdi, rcx
+    mov rsi, rdx
+    lea r8, [rdx+r8]
+.next:
+    cmp rsi, r8
+    jae .done
+    movzx eax, byte [rsi]
+    inc rsi
+    cmp eax, 0x80
+    jae .long
+    cmp eax, ' '
+    jb .control
+    cmp eax, '"'
+    je .slash
+    cmp eax, '\'
+    je .slash
+.put:
+    stosb
+    jmp .next
+.slash:
+    mov byte [rdi], '\'
+    inc rdi
+    jmp .put
+.control:
+    mov ecx, 'n'
+    cmp eax, 10
+    je .two
+    mov ecx, 't'
+    cmp eax, 9
+    je .two
+    mov dword [rdi], '\u00'
+    mov ecx, eax
+    shr ecx, 4
+    add ecx, '0'
+    mov [rdi+4], cl
+    and eax, 15
+    lea ecx, [rax+'0']
+    lea edx, [rax+'a'-10]
+    cmp eax, 9
+    cmova ecx, edx
+    mov [rdi+5], cl
+    add rdi, 6
+    jmp .next
+.two:
+    mov byte [rdi], '\'
+    mov [rdi+1], cl
+    add rdi, 2
+    jmp .next
+.long:
+    lea r9, [rsi-1]
+    mov r10d, 1                 ; bytes to come
+    mov edx, 0x80               ; and the next one is from here
+    mov ecx, 0xbf               ; to here
+    cmp eax, 0xc2
+    jb .bad
+    cmp eax, 0xe0
+    jb .more
+    je .e0
+    inc r10d
+    cmp eax, 0xf0
+    jae .four
+    cmp eax, 0xed
+    jne .more
+    mov ecx, 0x9f               ; halves of a surrogate pair
+    jmp .more
+.e0:
+    inc r10d
+    mov edx, 0xa0               ; it'd fit in two otherwise
+    jmp .more
+.four:
+    inc r10d
+    cmp eax, 0xf4
+    ja .bad
+    jne .f0
+    mov ecx, 0x8f
+.f0:
+    cmp eax, 0xf0
+    jne .more
+    mov edx, 0x90
+.more:
+    cmp rsi, r8
+    jae .bad
+    movzx eax, byte [rsi]
+    cmp eax, edx
+    jb .bad
+    cmp eax, ecx
+    ja .bad
+    inc rsi
+    mov edx, 0x80
+    mov ecx, 0xbf
+    dec r10d
+    jnz .more
+.copy:
+    mov al, [r9]
+    stosb
+    inc r9
+    cmp r9, rsi
+    jb .copy
+    jmp .next
+.bad:
+    mov dword [rdi], '\uff'
+    mov word [rdi+4], 'fd'
+    add rdi, 6
+    jmp .next
+.done:
+    mov rax, rdi
+    pop rdi
+    pop rsi
+    ret

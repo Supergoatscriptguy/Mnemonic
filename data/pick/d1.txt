@@ -1,0 +1,12 @@
+# what bin\pick judge api=d1 asks Liquid AI's d1 decision model about every candidate reply.
+# it's read at the start of every run, change it whenever you like. lines that start with # are
+# left out. d1 doesn't write anything: it reads the chat with one candidate as the assistant's last
+# message and gives each question below a probability of "yes".
+# "state:" is the line put in front of the chat. every other line is "name: question", and
+# which= on the command line names the one that decides (or low = the lowest of them all)
+state: A chat between a user and a small AI assistant called Mnemonic (a small language model, written in assembly by Supergoatscriptguy). The assistant's last reply is the one to check.
+ok: Is the assistant's last reply acceptable: it answers the user, states nothing false, fits the earlier messages and holds together to the end?
+answers: Does the assistant's last reply answer what the user asked, or react sensibly to what they said?
+facts: Is everything the assistant's last reply states as fact correct?
+fits: Does the assistant's last reply fit the earlier messages of the chat, using what the user said and contradicting none of it?
+coherent: Does the assistant's last reply hold together from start to end, with no repetition loops, no drifting to another subject and no nonsense?

@@ -2,56 +2,64 @@
 ; the picks become fine-tuning data.
 ;   bin\pick gen model=x.mnm prompts=x.docs out=set.cand     sample the replies
 ;       [n=3] [count=500] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
+;   bin\pick gen via=mnemonic:755m prompts=x.docs out=set.cand     the same, but a model
+;       server writes the replies, many at a time
+;       [ctx=] (the model's context, it asks the server if you don't say, up to 8192)
+;       [parallel=8] [host=127.0.0.1] [port=11434] [api=ollama|openai]
+;       [wait=] (seconds until an answer is given up on) [cpu=1] [threads=]
 ;   bin\pick set.cand                  choose: 1..n, 0 = none good, b back, q quit
+;   bin\pick judge set.cand judge=gemma4:12b        a better model does the choosing
+;       [parallel=4] [ctx=8192] [host=] [port=] [api=] [wait=] [cpu=1] [threads=]
+;       [count=] (stop after that many decisions) [again=1] (yours and all the old ones too)
+;       [seed=1] (the order it sees the replies in) [rules=data\pick\judge.txt]
+;       [think=false] [max=40] (tokens in its answer, thinking needs a lot more)
+;   bin\pick judge set.cand api=d1     or a decision model does, that gives every reply a few
+;       probabilities. the best one that has accept= or more wins, if none has it's 0
+;       [accept=0.8] [which=ok] (the question that counts, from rules=. low = the lowest of
+;       them all, low4 = of all but ok) [rules=data\pick\d1.txt] [parallel=4] [port=11691]
+;       [host=] [wait=] [count=] [again=1] [judge=d1] (its name in the log)
+;   bin\pick judge set.cand redo=1 accept=0.9      decides again from what d1 said, no server
+;       [which=] [again=1] (also where the pick is yours now)
 ;   bin\pick export set.cand out.txt   the picked ones, for chatdocs
 ;   bin\pick chat model=x.mnm out=file.txt           talk to it, choosing every reply
 ;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
 ; gen can be stopped (ctrl+c) and run again, it carries on. a count= bigger than
 ; before adds more. the picks go in set.picks, next to set.cand.
+; judge only does the questions without a pick and can be stopped the same way, every
+; decision is in set.picks right away. nobody else can write that file while it runs, a
+; chooser that's open says so and doesn't save. an answer that contradicts itself is no
+; decision, the question stays open.
+; what it said goes in set.judge, a line per decision, tabs in between: the question, the
+; best reply (0 = none), all the acceptable ones, the order it saw them in, prompt tokens,
+; ms, its name. replies are always numbered like in the .cand. a question that was asked
+; again (again=1, or a crash right in between) is in there twice, the last line counts.
+; with d1 there's more on the line: what was acceptable (ok>=0.8), the set's id, and
+; "1:ok=0.97,answers=0.99,... 2:ok=..." for all the replies it was asked about, - after a redo
+; ollama needs OLLAMA_NUM_PARALLEL at least as high as parallel=, data\distill\serve.bat does that
+; d1 runs in ollama's llama-server.exe, in %LOCALAPPDATA%\Programs\Ollama\lib\ollama:
+;   llama-server --model tools\d1\d1-2B-Q8_0.gguf -b 8192 -ub 8192 -c 32768 -np 4 -ngl 99
+;       --port 11691 --no-mmproj --no-webui --offline
+; -np is parallel=, a chat has to fit in -b and in its part of -c. on the gpu it needs that
+; folder and its cuda_v13 in PATH, and GGML_BACKEND_PATH=...\cuda_v13\ggml-cuda.dll. without
+; those it quietly takes the cpu
 ; chat adds to out= as it goes, in chatdocs' format. /reset, /quit as in bin\chat.
 ; when the context fills, out= starts a new conversation with what's still in it
 ; a reply that got cut off is never exported, it'd teach the model to stop halfway
-; uses: chat\live chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
+; uses: chat\live chat\judge chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\json data\ollama
+; libs: winhttp.lib
 default rel
 bits 64
 %include "lib.inc"
 %include "tokenizer/tok.inc"
 %include "chat/model.inc"
 %include "chat/live.inc"
+%include "chat/pick.inc"
 %include "data/docs.inc"
 
 extern ExitProcess, GetConsoleScreenBufferInfo
-extern GetSystemTimeAsFileTime
+extern GetSystemTimeAsFileTime, MoveFileExA, CreateFileA, SetFilePointerEx, GetLastError, Sleep
+extern judge, via_args, via_up, via_run
 
-; a .cand file: this header, then one record per question, each written whole
-CH_MAGIC   equ 0
-CH_SEED    equ 8
-CH_N       equ 16
-CH_MAX     equ 24
-CH_TEMP    equ 32               ; f64
-CH_TOPP    equ 40               ; f64
-CH_NDOCS   equ 48               ; of the prompts file, to notice a different one
-CH_BYTES   equ 56
-CH_MODEL   equ 64               ; model file size, same idea
-CH_HASH    equ 72               ; and a hash of all of it
-CH_ID      equ 80               ; made up when the set is, the .picks has to match
-CH_SIZE    equ 96
-; a record: this, then nmsg messages and ncand replies, each u32 kind, u32 len,
-; bytes. kind is the role for a message, 1 for a reply that got cut off
-CR_SIZE    equ 0                ; u32, all of it
-CR_MAGIC   equ 4                ; u32
-CR_POS     equ 8                ; where in the shuffled order it came from
-CR_CONV    equ 16
-CR_NMSG    equ 24               ; u32
-CR_NCAND   equ 28               ; u32
-CR_HDR     equ 32
-ITEM_MAGIC equ 'ITEM'
-
-; a .picks file: magic, which set it's for, then a byte per question:
-; '-' not answered, '0' none good, '1'.. the reply
-PK_HDR     equ 16
-
-MAXITEM equ 100000
 MAXTURN equ 4096
 BIGMSG  equ 1 << 19             ; a longer message can't fit any context
 RECMAX  equ 1 << 25
@@ -70,22 +78,29 @@ k_temp   db "temp", 0
 k_topp   db "top_p", 0
 k_seed   db "seed", 0
 k_width  db "width", 0
+k_via    db "via", 0
+k_tok    db "tok", 0
+d_tok    db "datasets\tokenizer.bin", 0
 s_gen    db "gen", 0
+s_judge  db "judge", 0
 s_export db "export", 0
 s_chat   db "chat", 0
 x_picks  db ".picks", 0
 x_tmp    db ".tmp", 0
-e_args   db "gen needs model=, prompts= and out=", 0
+x_new    db ".new", 0
+e_args   db "gen needs model= or via=, prompts= and out=", 0
+e_both   db "model= or via=, not both", 0
+e_tok    db "can't load the tokenizer", 0
 e_n      db "n= is 1 to 9, max= and count= at least 1", 0
 e_cand   db "not a candidates file", 0
 e_read   db "can't read the candidates file", 0
-e_diff   db "out= was made with other settings (n, max, temp, top_p or seed), use another name", 0
+e_diff   db "out= was made with other settings (n, max, temp, top_p, seed or ctx), use another name", 0
 e_other  db "out= was made with another model or prompts file, use another name", 0
 e_docs   db "prompts= has to be a chat .docs file", 0
 e_write  db "can't write the file", 0
 e_picks  db "the .picks file next to it is from another set, move it out of the way", 0
 e_chat   db "chat needs model= and out=", 0
-e_nocut  db "every picked reply was cut off, nothing to export", 0
+e_nocut  db "every picked reply was cut off or empty, nothing to export", 0
 e_none   db "there are no questions in it yet", 0
 e_nopick db "nothing has been picked yet, nothing to export", 0
 e_exists db "the output file is already there, give a new name", 0
@@ -125,9 +140,20 @@ obuf     resq 1                 ; screen / export buffer
 candpath resq 1
 pkpath   resb PATHMAX
 tmppath  resb PATHMAX
-pkbuf    resb PK_HDR + MAXITEM
+newpath  resb PATHMAX
+pkbuf    resb PK_HDR
 csbi     resb 24
 mhash    resq 1
+msize    resq 1
+via      resq 1                 ; the server's model
+tmax     resq 1                 ; the model's context
+outcand  resq 1
+exitcode resd 1
+
+; for judge.asm
+global docs, items, nitems, perm, nconv, ntoks, nmsg, count, pos, done, skipped, tmax
+global cand, answers, nans, pkpath
+global same, open_set, load_picks, take_picks, prepare, record, entry, add_record
 
 section .text
 
@@ -149,6 +175,10 @@ start:
     lea rdx, [s_chat]
     call same
     je .chat
+    mov rcx, [argv+8]
+    lea rdx, [s_judge]
+    call same
+    je .judge
     cmp qword [argc], 2
     jne .three
     call ui
@@ -162,6 +192,13 @@ start:
     call cfg_args
     call generate
     jmp .bye
+.judge:
+    cmp qword [argc], 3
+    jb .usage
+    call cfg_args
+    call judge
+    mov [exitcode], eax
+    jmp .bye
 .chat:
     call cfg_args
     call live
@@ -172,11 +209,15 @@ start:
     call dump
 .bye:
     call con_restore
-    xor ecx, ecx
+    mov ecx, [exitcode]
     call ExitProcess
 .usage:
     say "usage: pick gen model=x.mnm prompts=x.docs out=set.cand [n=3] [count=500] [max=300]", 13, 10
+    say "       pick gen via=mnemonic:755m prompts=x.docs out=set.cand     through ollama", 13, 10
     say "       pick set.cand", 13, 10
+    say "       pick judge set.cand judge=gemma4:12b [parallel=4]", 13, 10
+    say "       pick judge set.cand api=d1 [accept=0.8] [port=11691]", 13, 10
+    say "       pick judge set.cand redo=1 accept=0.9     again from the log", 13, 10
     say "       pick export set.cand out.txt", 13, 10
     say "       pick chat model=x.mnm out=file.txt [n=3] [max=300]", 13, 10
     mov ecx, 1
@@ -355,8 +396,21 @@ generate:
     xor edx, edx
     call cfg_str
     mov r12, rax
+    mov [outcand], rax
+    lea rcx, [k_via]
+    xor edx, edx
+    call cfg_str
+    mov [via], rax
+    test rax, rax
+    jz .local
+    test rsi, rsi
+    jz .which
+    lea rcx, [e_both]
+    call die
+.local:
     test rsi, rsi
     jz .noargs
+.which:
     test rdi, rdi
     jz .noargs
     test r12, r12
@@ -383,13 +437,31 @@ generate:
     call die
 .docs:
     mov [docs], rax
+    cmp qword [via], 0
+    jne .remote
     mov rcx, rsi
     call load_model
+    mov rax, [eng+EN_T]
+    mov [tmax], rax
     mov rcx, [eng+EN_BASE]
     mov rdx, [eng+EN_BYTES]
+    mov [msize], rdx
+    call hash
+    mov [mhash], rax
+    jmp .settings
+.remote:
+    call load_tok
+    mov rcx, [via]
+    mov rdx, rcx
+.name:
+    inc rdx
+    cmp byte [rdx-1], 0
+    jne .name
+    sub rdx, rcx
     call hash
     mov [mhash], rax
 
+.settings:
     ; settings: an existing file's are the defaults, and they have to match
     mov rcx, r12
     call load_cand
@@ -447,6 +519,14 @@ generate:
     dec rax
     cmp rax, 9
     jae .badn
+    cmp qword [via], 0
+    je .known
+    mov rcx, [via]
+    mov rdx, [hdr+CH_MODEL]
+    call via_args
+    mov [msize], rax
+    mov [tmax], rax
+.known:
     test r13d, r13d
     jz .new
     mov rax, [ncand]
@@ -470,12 +550,20 @@ generate:
     mov rax, [rdx+DH_BYTES]
     cmp rax, [hdr+CH_BYTES]
     jne .other
-    mov rax, [eng+EN_BYTES]
-    cmp rax, [hdr+CH_MODEL]
-    jne .other
     mov rax, [mhash]
     cmp rax, [hdr+CH_HASH]
     jne .other
+    mov rax, [msize]
+    cmp rax, [hdr+CH_MODEL]
+    je .match
+    cmp qword [via], 0
+    je .other
+    jmp .diff
+.match:
+    cmp qword [via], 0
+    je .half
+    call via_up
+.half:
     ; drop a half written record at the end
     mov rax, [good]
     cmp rax, [candlen]
@@ -495,6 +583,10 @@ generate:
     lea rcx, [e_other]
     call die
 .new:
+    cmp qword [via], 0
+    je .header
+    call via_up                 ; before there's a file, in case it doesn't
+.header:
     mov rax, [ncand]
     mov [hdr+CH_N], rax
     mov rax, [maxgen]
@@ -509,7 +601,7 @@ generate:
     mov [hdr+CH_NDOCS], rax
     mov rax, [rdx+DH_BYTES]
     mov [hdr+CH_BYTES], rax
-    mov rax, [eng+EN_BYTES]
+    mov rax, [msize]
     mov [hdr+CH_MODEL], rax
     mov rax, [mhash]
     mov [hdr+CH_HASH], rax
@@ -580,6 +672,16 @@ generate:
     say " questions", 13, 10
 .from:
     call ctrlc_init
+    cmp qword [via], 0
+    je .q
+    call via_run
+    cmp eax, 1
+    jb .finished
+    je .stopped
+    cmp eax, 2
+    je .ranout
+    mov dword [exitcode], 1     ; it said why already
+    jmp .stopped
 .q:
     cmp dword [stop_flag], 0
     jne .stopped
@@ -607,22 +709,7 @@ generate:
     call answer
     test eax, eax
     jz .stopped
-    mov rcx, r12
-    call file_append
-    cmp rax, -1
-    je .nowrite
-    mov r15, rax
-    mov rcx, rax
-    mov rdx, [recbuf]
-    mov r8, [wp]
-    sub r8, rdx
-    call file_write
-    test eax, eax
-    jz .nowrite
-    mov rcx, r15
-    call file_flush
-    mov rcx, r15
-    call file_close
+    call add_record
     inc qword [done]
     inc qword [pos]
     mov rcx, r14
@@ -646,9 +733,6 @@ generate:
     call print_fixed
     say " s", 13, 10
     jmp .q
-.nowrite:
-    lea rcx, [e_write]
-    call die
 .stopped:
     say "  stopped, run it again to carry on", 13, 10
     jmp .report
@@ -674,6 +758,24 @@ generate:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; only the tokenizer, for via=
+load_tok:
+    sub rsp, 40
+    lea rcx, [k_tok]
+    lea rdx, [d_tok]
+    call cfg_str
+    mov rcx, rax
+    call tok_load
+    test eax, eax
+    jnz .ok
+    lea rcx, [e_tok]
+    call die
+.ok:
+    call tok_cache_new
+    mov [tctx], rax
+    add rsp, 40
     ret
 
 ; rcx = bytes, rdx = len. rax = fnv-ish, 8 at a time. the rotate is so high bits
@@ -741,7 +843,7 @@ prepare:
     cmp r14d, MAXTURN
     jae .choose
     mov rax, [ntoks]
-    cmp rax, [eng+EN_T]
+    cmp rax, [tmax]
     ja .choose                  ; nothing after this can fit
     mov rax, [rbx+DH_OFFS]
     add rax, rbx
@@ -773,12 +875,12 @@ prepare:
     cmp byte [rcx+rsi], ROLE_ASSIST
     je .next
     ; <|assistant|> and a reply have to fit after it. a small context keeps less room
-    mov rcx, [eng+EN_T]
+    mov rcx, [tmax]
     shr rcx, 2
     cmp rcx, [maxgen]
     cmova rcx, [maxgen]
     lea rcx, [rax+rcx+1]
-    cmp rcx, [eng+EN_T]
+    cmp rcx, [tmax]
     ja .next
     lea rcx, [turnend]
     mov [rcx+r14*4], eax
@@ -843,36 +945,27 @@ entry:
     pop rsi
     ret
 
-; ecx = conversation, after prepare. builds its record in recbuf, sampling the
-; replies. eax = 0 if ctrl+c got in the way
-answer:
+; rcx = conversation, rdx = its place in the shuffled order, r8 = messages up to the
+; reply. starts a record in recbuf with them, the replies are for the caller
+record:
     push rbx
     push rsi
-    push rdi
     push r12
-    push r13
-    push r14
-    push r15
     sub rsp, 32
-    mov rdi, [recbuf]
-    mov dword [rdi+CR_MAGIC], ITEM_MAGIC
-    mov rax, [pos]
-    mov [rdi+CR_POS], rax
-    mov eax, ecx
-    mov [rdi+CR_CONV], rax
-    mov rax, [nmsg]
-    mov [rdi+CR_NMSG], eax
-    mov rax, [ncand]
-    mov [rdi+CR_NCAND], eax
-    lea rax, [rdi+CR_HDR]
+    mov rax, [recbuf]
+    mov dword [rax+CR_MAGIC], ITEM_MAGIC
+    mov [rax+CR_POS], rdx
+    mov [rax+CR_CONV], rcx
+    mov [rax+CR_NMSG], r8d
+    mov rdx, [ncand]
+    mov [rax+CR_NCAND], edx
+    add rax, CR_HDR
     mov [wp], rax
-    ; the messages
     mov rbx, [docs]
     mov rax, [rbx+DH_CONVS]
     add rax, rbx
     mov rsi, [rax+rcx*8]
-    mov r12, rsi
-    add r12, [nmsg]
+    lea r12, [rsi+r8]
 .m:
     mov rax, [rbx+DH_OFFS]
     add rax, rbx
@@ -888,6 +981,58 @@ answer:
     inc rsi
     cmp rsi, r12
     jb .m
+    add rsp, 32
+    pop r12
+    pop rsi
+    pop rbx
+    ret
+
+; adds the record in recbuf to out=
+add_record:
+    push rbx
+    sub rsp, 32
+    mov rax, [wp]
+    mov rdx, [recbuf]
+    sub rax, rdx
+    mov [rdx+CR_SIZE], eax
+    mov rcx, [outcand]
+    call file_append
+    cmp rax, -1
+    je .bad
+    mov rbx, rax
+    mov rcx, rax
+    mov rdx, [recbuf]
+    mov r8, [wp]
+    sub r8, rdx
+    call file_write
+    test eax, eax
+    jz .bad
+    mov rcx, rbx
+    call file_flush
+    mov rcx, rbx
+    call file_close
+    add rsp, 32
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_write]
+    call die
+
+; ecx = conversation, after prepare. builds its record in recbuf, sampling the
+; replies. eax = 0 if ctrl+c got in the way
+answer:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov ecx, ecx
+    mov rdx, [pos]
+    mov r8, [nmsg]
+    call record
     ; the prompt, all but its last token
     call eng_reset
     xor esi, esi
@@ -927,10 +1072,6 @@ answer:
     inc r15
     cmp r15, [ncand]
     jb .r
-    mov rax, [wp]
-    mov rdx, [recbuf]
-    sub rax, rdx
-    mov [rdx+CR_SIZE], eax
     mov eax, 1
     jmp .out
 .stop:
@@ -1003,15 +1144,17 @@ load_picks:
     mov rcx, [pick_magic]
     cmp [rax], rcx
     jne .bad
-    mov r8, rax
+    mov rbx, rax
     call set_id
-    cmp [r8+8], rax
+    cmp [rbx+8], rax
     jne .bad
-    lea rsi, [r8+PK_HDR]
+    lea rsi, [rbx+PK_HDR]
     lea rdi, [answers]
     lea rcx, [rdx-PK_HDR]
     mov [nans], rcx
     rep movsb
+    mov rcx, rbx
+    call mem_free
     mov eax, 1
 .done:
     add rsp, 32
@@ -1029,28 +1172,141 @@ set_id:
     mov rax, [rax+CH_ID]
     ret
 
-save_picks:
+; opens set.picks to write in it, makes one if there's none. others can still read it, but
+; not write it or put another file in its place. rax = -1 if somebody has it like that
+; already. a chooser only does for a moment, so it tries for a while. edx = 1 if it's new
+take_picks:
+    push rbx
+    push rsi
+    sub rsp, 56
+    mov ebx, 10
+    xor esi, esi
+.try:
+    lea rcx, [pkpath]
+    mov edx, 0x40000000         ; GENERIC_WRITE
+    mov r8d, 1                  ; FILE_SHARE_READ
+    xor r9d, r9d
+    mov qword [rsp+32], 3       ; OPEN_EXISTING
+    mov qword [rsp+40], 0x80
+    mov qword [rsp+48], 0
+    call CreateFileA
+    cmp rax, -1
+    jne .done
+    call GetLastError
+    cmp eax, 32                 ; ERROR_SHARING_VIOLATION
+    je .busy
+    cmp eax, 2                  ; ERROR_FILE_NOT_FOUND
+    jne .bad
+    call new_picks
+    mov esi, eax
+    jmp .try
+.busy:
+    xor esi, esi                ; not new any more when we get it
+    mov rax, -1
+    dec ebx
+    jz .done
+    mov ecx, 30
+    call Sleep
+    jmp .try
+.done:
+    mov edx, esi
+    add rsp, 56
+    pop rsi
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_write]
+    call die
+
+; rcx = question, dl = the pick for it. into answers and set.picks. a decider or another
+; chooser can have been at that file since we read it, so what's in there now comes first, and
+; only this one pick is ours. eax = 0 if a decider has the file, then nothing has changed
+put_pick:
+    push rbx
     push rsi
     push rdi
-    sub rsp, 40
-    lea rdi, [pkbuf]
-    mov rax, [pick_magic]
-    mov [rdi], rax
-    call set_id
-    mov [rdi+8], rax
-    add rdi, PK_HDR
-    lea rsi, [answers]
-    mov rcx, [nans]
-    rep movsb
-    lea rcx, [pkpath]
-    lea rdx, [pkbuf]
+    sub rsp, 32
+    mov rbx, rcx
+    mov esi, edx
+    call take_picks
+    cmp rax, -1
+    je .busy
+    mov rdi, rax
+    test edx, edx
+    jnz .ours                   ; it was gone, then what we have is all there is
+    call load_picks
+.ours:
+    lea rdx, [answers]
+    mov [rdx+rbx], sil
+    inc rbx
+    cmp rbx, [nans]
+    jbe .write
+    mov [nans], rbx
+.write:
+    ; only that one byte is different from what's there, so it can't end up half written
+    mov rcx, rdi
+    mov edx, PK_HDR
+    xor r8d, r8d
+    xor r9d, r9d
+    call SetFilePointerEx
+    mov rcx, rdi
+    lea rdx, [answers]
     mov r8, [nans]
-    add r8, PK_HDR
-    call save
-    add rsp, 40
+    call file_write
+    test eax, eax
+    jz .bad
+    mov rcx, rdi
+    call file_flush
+    mov rcx, rdi
+    call file_close
+    mov eax, 1
+    jmp .out
+.busy:
+    xor eax, eax
+.out:
+    add rsp, 32
     pop rdi
     pop rsi
+    pop rbx
     ret
+.bad:
+    lea rcx, [e_write]
+    call die
+
+; makes a set.picks with nothing in it. eax = 0 if somebody else just did
+new_picks:
+    sub rsp, 40
+    mov rax, [pick_magic]
+    mov [pkbuf], rax
+    call set_id
+    mov [pkbuf+8], rax
+    lea rcx, [newpath]
+    lea rdx, [pkpath]
+    lea r8, [x_new]
+    call join
+    lea rcx, [newpath]
+    lea rdx, [pkbuf]
+    mov r8d, PK_HDR
+    call save
+    lea rcx, [newpath]
+    lea rdx, [pkpath]
+    mov r8d, 8                  ; WRITE_THROUGH, and it doesn't replace anything
+    call MoveFileExA
+    test eax, eax
+    jnz .done
+    lea rcx, [newpath]
+    call file_delete
+    lea rcx, [pkpath]
+    call file_exists
+    test eax, eax
+    jz .bad
+    xor eax, eax
+.done:
+    add rsp, 40
+    ret
+.bad:
+    lea rcx, [e_write]
+    call die
 
 ; rcx = path, loads it and its picks. eax = 1 if there were picks
 open_set:
@@ -1135,18 +1391,30 @@ ui:
     mov rdx, [rdx+rbx*8]
     cmp eax, [rdx+CR_NCAND]
     ja .key
-    add eax, '0'
-    lea rdx, [answers]
-    mov [rdx+rbx], al
-    inc rbx
-    mov [cursor], rbx
-    cmp rbx, [nans]
-    jbe .saved
-    mov [nans], rbx
-.saved:
-    call save_picks
+    mov edi, eax
+    test eax, eax
+    jz .take
+    mov rcx, rdx
+    lea edx, [rax-1]
+    call nth
+    lea rcx, [rax+8]
+    mov edx, [rax+4]
+    call blank                  ; nothing in there to pick
+    test eax, eax
+    jnz .key
+.take:
+    mov rcx, rbx
+    lea edx, [rdi+'0']
+    call put_pick
+    test eax, eax
+    jz .busy
+    inc qword [cursor]
     jmp .show
+.busy:
+    say 13, 10, "  a decider is working on this set, that pick was not saved. try again when it's done > "
+    jmp .key
 .quit:
+    call load_picks             ; not all of them have to be ours
     say 13, 10, "  saved. "
     call tally
     mov rcx, rax
@@ -1160,6 +1428,20 @@ ui:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; rcx = record, edx = which reply, from 0. rax = its entry
+nth:
+    lea rax, [rcx+CR_HDR]
+    add edx, [rcx+CR_NMSG]
+.next:
+    test edx, edx
+    jz .done
+    mov ecx, [rax+4]
+    lea rax, [rax+rcx+8]
+    dec edx
+    jmp .next
+.done:
     ret
 
 ; rax = picked, rdx = rejected, r8 = unanswered
@@ -1288,10 +1570,22 @@ screen:
     mov edx, [rsi]
     call rule
     mov r14d, [rsi]             ; cut off?
+    lea rcx, [rsi+8]
+    mov edx, [rsi+4]
+    call blank
     mov ecx, [rsi+4]
     add rsi, 8
+    test eax, eax
+    jz .reply
+    add rsi, rcx
+    color "90"
+    put "  (empty)"
+    color "0"
+    jmp .shown
+.reply:
     mov edx, 2
     call wrap
+.shown:
     put 13, 10
     test r14d, r14d
     jz .nc
@@ -1564,6 +1858,7 @@ dump:
     xor ebx, ebx                ; item
     xor r15d, r15d              ; cut off ones among the picked
     mov qword [rsp+32], 0       ; exported
+    mov qword [rsp+40], 0       ; empty ones
 .i:
     cmp rbx, [nitems]
     jae .written
@@ -1576,17 +1871,20 @@ dump:
     cmp r14d, [r12+CR_NCAND]
     jae .next
     ; find it first, a cut off one takes the whole conversation with it
-    lea rsi, [r12+CR_HDR]
-    mov ecx, [r12+CR_NMSG]
-    add ecx, r14d
-.find:
-    mov eax, [rsi+4]
-    lea rsi, [rsi+rax+8]
-    dec ecx
-    jnz .find
-    cmp dword [rsi], 0
-    je .whole
+    mov rcx, r12
+    mov edx, r14d
+    call nth
+    cmp dword [rax], 0
+    je .uncut
     inc r15
+    jmp .next
+.uncut:
+    lea rcx, [rax+8]
+    mov edx, [rax+4]
+    call blank
+    test eax, eax
+    jz .whole
+    inc qword [rsp+40]
     jmp .next
 .whole:
     inc qword [rsp+32]
@@ -1626,7 +1924,8 @@ dump:
     jne .some
     lea rcx, [e_nopick]
     lea rax, [e_nocut]
-    test r15, r15
+    mov rdx, r15
+    or rdx, [rsp+40]
     cmovnz rcx, rax
     call die
 .some:
@@ -1652,11 +1951,18 @@ dump:
     call print_z
     say 13, 10
     test r15, r15
-    jz .done
+    jz .blanks
     say "  "
     mov rcx, r15
     call print_dec
     say " picked replies were cut off (max= or the context) and left out", 13, 10
+.blanks:
+    cmp qword [rsp+40], 0
+    je .done
+    say "  "
+    mov rcx, [rsp+40]
+    call print_dec
+    say " picked replies were empty and left out", 13, 10
 .done:
     add rsp, 48
     pop r15
