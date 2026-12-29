@@ -2018,6 +2018,8 @@ save:
     mov [hdr+CK_TOTAL], rax
     mov eax, [mdl_muon]
     mov [hdr+CK_MUON], rax
+    mov rax, [ld_hash]
+    mov [hdr+CK_TOKHASH], rax
     ; checkpoints\run\step_00001234.ckpt
     lea rcx, [msg]
     lea rdx, [ckpath]

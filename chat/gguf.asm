@@ -1,4 +1,4 @@
-; gguf checkpoint.ckpt out.gguf [q8_0|q4_0|f16|f32] [tok=datasets\tokenizer.bin] [rope_base=10000] [name=Mnemonic] [fit=0]
+; gguf checkpoint.ckpt out.gguf [q8_0|q4_0|f16|f32] [tok=...] [forcetok=1] [rope_base=10000] [name=Mnemonic] [fit=0]
 ; a training checkpoint -> a gguf file, for llama.cpp and ollama. mnemonic is already laid
 ; out like llama (rope on (2i, 2i+1) pairs, kv head = q head / group size, gate first in
 ; w13), so it goes in as arch "llama" with qkv and w13 cut into their parts. there's no
@@ -6,7 +6,7 @@
 ; the vocab is gpt2-style byte-level bpe, pre-tokenizer "llama-bpe". a v2 tokenizer
 ; splits exactly like that. v1 doesn't (digits 1-2 at a time, simpler unicode), so its
 ; models see numbers with 3+ digits and some symbols a bit differently than in training
-; uses: chat\quant tokenizer\tok tokenizer\pretok
+; uses: chat\quant chat\tokpick tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
@@ -14,7 +14,7 @@ bits 64
 %include "train/train.inc"
 %include "chat/model.inc"
 
-extern ExitProcess
+extern ExitProcess, tok_pick
 
 ; gguf value types
 GV_U32   equ 4
@@ -42,11 +42,9 @@ CHUNK    equ 8192               ; floats per qx_vec call
 METASZ   equ 16 << 20
 
 section .rdata
-k_tok    db "tok", 0
 k_rope   db "rope_base", 0
 k_name   db "name", 0
 k_fit    db "fit", 0
-d_tok    db "datasets\tokenizer.bin", 0
 d_name   db "Mnemonic", 0
 e_usage  db "usage: gguf checkpoint.ckpt out.gguf [q8_0|q4_0|f16|f32]", 0
 e_ckpt   db "not a checkpoint: ", 0
@@ -82,6 +80,7 @@ t_merges db "tokenizer.ggml.merges", 0
 t_bos    db "tokenizer.ggml.bos_token_id", 0
 t_eos    db "tokenizer.ggml.eos_token_id", 0
 t_eot    db "tokenizer.ggml.eot_token_id", 0
+t_eom    db "tokenizer.ggml.eom_token_id", 0
 t_addbos db "tokenizer.ggml.add_bos_token", 0
 t_addeos db "tokenizer.ggml.add_eos_token", 0
 t_tmpl   db "tokenizer.chat_template", 0
@@ -238,9 +237,9 @@ start:
     cvtsd2ss xmm0, xmm0
     movd [ropef], xmm0
     ; the tokenizer: tok_bytes for the token texts, the file itself for the merges
-    lea rcx, [k_tok]
-    lea rdx, [d_tok]
-    call cfg_str
+    mov rax, [ck]
+    mov rcx, [rax+CK_TOKHASH]
+    call tok_pick
     mov rbx, rax
     mov rcx, rax
     call tok_load
@@ -654,6 +653,8 @@ metadata:
     u32kv t_bos, TOK_BOS
     u32kv t_eos, TOK_END
     u32kv t_eot, TOK_END
+    ; now and then the model draws <|bos|> and starts a web page. eom ends the reply there
+    u32kv t_eom, TOK_BOS
     lea rcx, [t_addbos]
     mov dl, 1
     call kv_bool

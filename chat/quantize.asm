@@ -1,9 +1,9 @@
-; quantize checkpoint.ckpt out.mnm [q8|q4|f32] [rope_base=10000] [tok=datasets\tokenizer.bin] [fit=0]
+; quantize checkpoint.ckpt out.mnm [q8|q4|f32] [rope_base=10000] [tok=...] [forcetok=1] [fit=0]
 ; a training checkpoint -> a model file for the cpu (chat/model.inc): the f32
 ; weights, int8 with a scale per row, or int4 with a scale per group of 32.
 ; the norm weights stay f32. int4 scales are searched for (q4_row_fit), fit=0 gives the
 ; old max/7 ones (q4_row)
-; uses: chat\quant tokenizer\tok tokenizer\pretok
+; uses: chat\quant chat\tokpick tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
@@ -11,13 +11,11 @@ bits 64
 %include "train/train.inc"
 %include "chat/model.inc"
 
-extern ExitProcess
+extern ExitProcess, tok_pick
 
 section .rdata
 k_rope   db "rope_base", 0
-k_tok    db "tok", 0
 k_fit    db "fit", 0
-d_tok    db "datasets\tokenizer.bin", 0
 e_usage  db "usage: quantize checkpoint.ckpt out.mnm [q8|q4|f32]", 0
 e_ckpt   db "not a checkpoint: ", 0
 e_write  db "couldn't write ", 0
@@ -137,9 +135,8 @@ start:
     movsd xmm1, [c_rope]
     call cfg_float
     movsd [hdr+MF_ROPE], xmm0
-    lea rcx, [k_tok]
-    lea rdx, [d_tok]
-    call cfg_str
+    mov rcx, [rbx+CK_TOKHASH]
+    call tok_pick
     mov rcx, rax
     call tok_load
     test eax, eax

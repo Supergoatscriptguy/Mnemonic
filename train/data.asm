@@ -25,12 +25,13 @@ e_part   db "rowpack didn't finish this set, delete it and pack again: ", 0
 
 section .bss
 alignb 8
-global ld_nfiles, ld_file, ld_off, ld_chat, ld_ctx
+global ld_nfiles, ld_file, ld_off, ld_chat, ld_ctx, ld_hash
 ld_nfiles resq 1
 ld_file   resq 1                ; file the next row comes from
 ld_off    resq 1                ; and its first token
 ld_chat   resq 1                ; 1 = chat files, MASKBIT marks the targets
 ld_ctx    resq 1                ; the model's ctx, packed files have to match
+ld_hash   resq 1                ; the tokenizer that made the data, for the checkpoint
 disj      resq 1                ; 1 = the mapped file has TF_DISJ
 vchat     resq 1
 keepctx   resq 1
@@ -151,6 +152,8 @@ mapfile:
     jne .bad
     cmp qword [rax+TF_VOCAB], VOCAB
     jne .bad
+    mov rcx, [rax+TF_HASH]
+    mov [ld_hash], rcx
     mov rcx, [rax+TF_NTOK]
     mov [ntok], rcx
     sub rdx, TF_SIZE
