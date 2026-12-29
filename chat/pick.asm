@@ -35,6 +35,9 @@
 ; again (again=1, or a crash right in between) is in there twice, the last line counts.
 ; with d1 there's more on the line: what was acceptable (ok>=0.8), the set's id, and
 ; "1:ok=0.97,answers=0.99,... 2:ok=..." for all the replies it was asked about, - after a redo
+; a pick from the chooser gets a short line too, if there's a log by then: the question, the
+; pick, the set's id and "you". redo=1 goes by that, the pick can be the same as the decider's
+; a line that a kill cut short ends in a row of tabs, nobody reads those
 ; ollama needs OLLAMA_NUM_PARALLEL at least as high as parallel=, data\distill\serve.bat does that
 ; d1 runs in ollama's llama-server.exe, in %LOCALAPPDATA%\Programs\Ollama\lib\ollama:
 ;   llama-server --model tools\d1\d1-2B-Q8_0.gguf -b 8192 -ub 8192 -c 32768 -np 4 -ngl 99
@@ -58,7 +61,7 @@ bits 64
 
 extern ExitProcess, GetConsoleScreenBufferInfo
 extern GetSystemTimeAsFileTime, MoveFileExA, CreateFileA, SetFilePointerEx, GetLastError, Sleep
-extern judge, via_args, via_up, via_run
+extern judge, via_args, via_up, via_run, by_hand, numarg, seedarg
 
 MAXTURN equ 4096
 BIGMSG  equ 1 << 19             ; a longer message can't fit any context
@@ -76,8 +79,8 @@ k_count  db "count", 0
 k_max    db "max", 0
 k_temp   db "temp", 0
 k_topp   db "top_p", 0
-k_seed   db "seed", 0
 k_width  db "width", 0
+k_thr    db "threads", 0
 k_via    db "via", 0
 k_tok    db "tok", 0
 d_tok    db "datasets\tokenizer.bin", 0
@@ -439,6 +442,10 @@ generate:
     mov [docs], rax
     cmp qword [via], 0
     jne .remote
+    lea rcx, [k_thr]            ; load_model takes anything
+    xor edx, edx
+    xor r8d, r8d
+    call numarg
     mov rcx, rsi
     call load_model
     mov rax, [eng+EN_T]
@@ -491,11 +498,11 @@ generate:
     mov [ncand], rax
     lea rcx, [k_max]
     mov rdx, [hdr+CH_MAX]
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [maxgen], rax
-    lea rcx, [k_seed]
     mov rdx, [hdr+CH_SEED]
-    call cfg_int
+    call seedarg
     mov rbx, rax
     lea rcx, [k_temp]
     movsd xmm1, [hdr+CH_TEMP]
@@ -1236,6 +1243,9 @@ put_pick:
     jnz .ours                   ; it was gone, then what we have is all there is
     call load_picks
 .ours:
+    mov rcx, rbx
+    mov edx, esi
+    call by_hand
     lea rdx, [answers]
     mov [rdx+rbx], sil
     inc rbx
@@ -1364,6 +1374,12 @@ ui:
 .at:
     mov [cursor], rax
 .show:
+    lea rcx, [pkpath]           ; a decider can have been here meanwhile. if it's gone we
+    call file_exists            ; still know what was in it
+    test eax, eax
+    jz .draw
+    call load_picks
+.draw:
     call screen
 .key:
     call con_key

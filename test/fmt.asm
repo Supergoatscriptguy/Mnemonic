@@ -122,5 +122,7 @@ start:
     tparse "123.456", 123.456
     tparse "5", 5.0
     tparse "1.0e+2", 100.0
+    tparse "1e4294967296", 0x7ff0000000000000
+    tparse "1e-4294967297", 0.0
 
     jmp t_done

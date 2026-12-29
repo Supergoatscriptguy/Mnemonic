@@ -418,9 +418,11 @@ parse_float:
     sub edx, '0'
     cmp edx, 9
     ja .edone
+    inc rcx
+    cmp r11d, 9999              ; that's 0 or infinity already, more would only wrap around
+    ja .edig
     imul r11d, r11d, 10
     add r11d, edx
-    inc rcx
     jmp .edig
 .edone:
     test r10d, r10d

@@ -61,6 +61,8 @@ T_NUMS   equ T_START + 136      ; what goes in the log of that, 0 = nothing
 T_SAME   equ T_START + 144      ; 1 = this decision is in the log and in set.picks like that
 T_SIZE   equ T_START + 152
 
+NPARTS   equ 10                 ; fields in a line of the log, when it's d1's
+
 ; a question gen is working on
 V_POS    equ 0
 V_CONV   equ 8
@@ -124,6 +126,7 @@ e_accept db "accept= is a probability, from 0 to 1", 0
 e_par    db "parallel= is a number, up to 64", 0
 e_port   db "port= is a number, up to 65535", 0
 e_count  db "count= is a number, 0 or more", 0
+e_seed   db "seed= is a whole number", 0
 e_which  db "which= is the name of a question in rules=, or low or low4", 0
 e_nolog  db "nothing from d1 in the log, redo=1 only works after a judge api=d1", 0
 e_http   db "can't open winhttp", 0
@@ -131,6 +134,9 @@ e_mem    db "out of memory", 0
 e_write  db "can't write next to the .cand file", 0
 e_busy   db "the .picks file is in use, by another judge or the chooser. try again when that's done", 0
 e_ctx    db "the server doesn't say how long the model's context is, ctx= has to", 0
+cutline  times NPARTS db 9
+         db 10
+cutlen   equ $ - cutline
 ; a word like that on the ok line means there are none. "t" is the end of aren't
 align 8
 nowords  dq "none", "no", "not", "nothing", "neither", "nobody", "nil", "null", "zero", "empty", "any", "n", "t", "wrong", 0
@@ -190,10 +196,10 @@ nq       resq 1
 qnames   resb MAXQ * NAMELEN
 jline    resb 4096 + PROBCAP
 ; redo=1
-NPARTS     equ 10
 parts      resq NPARTS
 lastl    resq MAXITEM           ; every question's last line in the log
 numl     resq MAXITEM           ; and the last one with probabilities
+hand     resb MAXITEM           ; 1 = somebody has picked it since then
 setid    resb 24
 jname    resb 256
 nchanged resq 1
@@ -282,20 +288,24 @@ serve_args:
     div rcx
     lea rdx, [rax+120]
     lea rcx, [k_wait]
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     imul rax, rax, 1000
     mov [base+OL_WAIT], rax
     lea rcx, [k_cpu]
     xor edx, edx
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [base+OL_CPU], rax
     lea rcx, [k_thr]
     xor edx, edx
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [base+OL_THREADS], rax
     lea rcx, [k_ctx]
     mov rdx, [rsp+40]
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [rsp+40], rax
     cmp qword [conn+OC_API], API_OPENAI
     je .open                    ; there it's set when the server starts
@@ -377,35 +387,87 @@ isnum:
     ret
 
 ; rcx = key, rdx = default, r8 = what to say when it's no whole number. rax = its value. for
-; the ones where cfg_int's 0 for anything it can't read would do something else than asked
+; the ones where cfg_int's 0 for anything it can't read would do something else than asked.
+; r8 = 0 says it with the key
+global numarg
 numarg:
     push rbx
     push rsi
-    sub rsp, 40
+    push rdi
+    sub rsp, 32
     mov rbx, rdx
     mov rsi, r8
+    mov rdi, rcx
     xor edx, edx
     call cfg_str
     test rax, rax
     jz .default
     mov rcx, rax
-    call isnum
-    test rax, rax
-    jz .bad
-    cvtsd2si rax, xmm0
-    cvtsi2sd xmm1, rax
-    comisd xmm0, xmm1
+    call iswhole
     je .out
+    test rsi, rsi
+    jnz .bad
+    mov rsi, rdi
+    lea rdi, [row]
+    putz rsi
+    emit "= is a whole number, 0 or more", 0
+    lea rsi, [row]
 .bad:
     mov rcx, rsi
     call fatal
 .default:
     mov rax, rbx
 .out:
-    add rsp, 40
+    add rsp, 32
+    pop rdi
     pop rsi
     pop rbx
     ret
+
+; rcx = text. zf set if it's a whole number without a minus, rax = that
+iswhole:
+    sub rsp, 40
+    call isnum
+    test rax, rax
+    jz .no
+    cvtsd2si rax, xmm0
+    cvtsi2sd xmm1, rax
+    comisd xmm0, xmm1
+    jmp .out
+.no:
+    test esp, esp
+.out:
+    lea rsp, [rsp+40]           ; keeps the flags
+    ret
+
+; rdx = default. rax = seed=, that one can have a minus and more digits than a double
+global seedarg
+seedarg:
+    push rbx
+    sub rsp, 32
+    mov rbx, rdx
+    lea rcx, [k_seed]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz .take
+    mov rcx, rax
+    cmp byte [rcx], '-'
+    jne .digits
+    inc rcx
+.digits:
+    call iswhole
+    jne .bad
+.take:
+    lea rcx, [k_seed]
+    mov rdx, rbx
+    call cfg_int
+    add rsp, 32
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_seed]
+    call fatal
 
 ; rcx = bytes every thread needs for its messages. makes the threads' memory and gets the
 ; server to load the model, so that doesn't count as somebody's waiting time. quits if the
@@ -802,7 +864,8 @@ judge:
     sub rsp, 32
     lea rcx, [k_redo]
     xor edx, edx
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     test eax, eax
     jz .ask
     call redo
@@ -834,7 +897,8 @@ judge:
     jne .max
     lea rcx, [k_max]
     mov edx, 40
-    call cfg_int
+    xor r8d, r8d
+    call numarg
 .max:
     mov r9, rax
     mov rcx, rbx
@@ -843,13 +907,13 @@ judge:
     call serve_args
     lea rax, [s_zero]
     mov [base+OL_TEMP], rax
-    lea rcx, [k_seed]
     mov edx, 1
-    call cfg_int
+    call seedarg
     mov [seed], rax
     lea rcx, [k_again]
     xor edx, edx
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [again], eax
     lea rcx, [k_count]
     mov rdx, -1
@@ -1031,8 +1095,7 @@ open_files:
     mov [nans], rax
 .log:
     call log_path
-    lea rcx, [jpath]
-    call file_append
+    call open_log
     mov [f_log], rax
     cmp rax, -1
     je .bad
@@ -1056,6 +1119,92 @@ log_path:
     mov byte [rax-1], 'e'
     add rsp, 40
     ret
+
+; rax = jpath's handle for adding to it, or -1. if a kill cut the last line short that gets ended
+; first, with so many tabs that redo=1 doesn't take what's there of it for a whole one
+open_log:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [jpath]
+    call file_append
+    mov rbx, rax
+    cmp rax, -1
+    je .done
+    lea rcx, [jpath]
+    call file_open
+    mov rsi, rax
+    mov rcx, rax
+    mov rdx, -1
+    xor r8d, r8d
+    mov r9d, 2                  ; FILE_END
+    call SetFilePointerEx
+    mov byte [rsp+32], 10       ; stays that way if it's empty
+    mov rcx, rsi
+    lea rdx, [rsp+32]
+    mov r8d, 1
+    call file_read
+    mov rcx, rsi
+    call file_close
+    cmp byte [rsp+32], 10
+    je .done
+    mov rcx, rbx
+    lea rdx, [cutline]
+    mov r8d, cutlen
+    call file_write
+.done:
+    mov rax, rbx
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = question, dl = what the chooser got for it. a line for the log if there is one, or redo=1
+; takes it for the decider's when it's the same. with set.picks taken, so nobody's writing in there
+global by_hand
+by_hand:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rsi, rcx
+    mov ebx, edx
+    call log_path
+    lea rcx, [jpath]
+    call file_exists
+    test eax, eax
+    jz .done
+    lea rdi, [jline]
+    inc rsi
+    putn rsi
+    mov byte [rdi], 9
+    mov [rdi+1], bl
+    mov byte [rdi+2], 9
+    add rdi, 3
+    call put_setid
+    emit 9, "you", 10
+    call open_log
+    cmp rax, -1
+    je .bad
+    mov rbx, rax
+    mov rcx, rax
+    lea rdx, [jline]
+    mov r8, rdi
+    sub r8, rdx
+    call file_write
+    test eax, eax
+    jz .bad
+    mov rcx, rbx
+    call file_close
+.done:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_write]
+    call fatal
 
 ; par_for callback on thread r9. a question after the other until there are none
 judge_work:
@@ -2898,7 +3047,8 @@ is_field:
     ret
 
 ; decides again from what d1 said before, with another which= or accept=. asks nobody. a pick
-; that isn't the last one in the log is a person's, those stay unless it's again=1. eax = 0
+; that isn't the last one in the log is a person's, and so is one where that line is from the
+; chooser. those stay unless it's again=1. eax = 0
 redo:
     push rbx
     push rsi
@@ -2910,16 +3060,19 @@ redo:
     call d1_args
     lea rcx, [k_again]
     xor edx, edx
-    call cfg_int
+    xor r8d, r8d
+    call numarg
     mov [again], eax
     mov rcx, [argv+16]
     call open_set
     call log_path
+.log:
     lea rcx, [jpath]
     call file_read_all
     test rax, rax
     jz .nolog
     mov rsi, rax
+    mov qword [nother], 0
     lea rdi, [setid]
     call put_setid
     xor r12d, r12d              ; is there anything to go by
@@ -2941,6 +3094,16 @@ redo:
     call .keep
     jmp .numbers
 .d1:
+    cmp ebx, 4
+    jne .full
+    mov rcx, [parts+2*8]
+    lea rdx, [setid]
+    call is_field
+    jne .other
+    lea rax, [hand]
+    mov byte [rax+r13], 1
+    jmp .line
+.full:
     cmp ebx, NPARTS
     jne .line
     mov rcx, [parts+8*8]
@@ -2959,6 +3122,8 @@ redo:
 .keep:
     lea rax, [lastl]
     mov [rax+r13*8], rdi
+    lea rax, [hand]
+    mov byte [rax+r13], 0
     ret
 .other:
     inc qword [nother]
@@ -2969,7 +3134,11 @@ redo:
 .read:
     test r12d, r12d
     jz .nolog
-    call open_files
+    cmp qword [f_picks], 0
+    jne .taken
+    call open_files             ; the chooser can have been in there until now, so once more
+    jmp .log
+.taken:
     lea rax, [jname]
     mov [base+OL_MODEL], rax
     lea rbx, [tstate]
@@ -3030,9 +3199,13 @@ redo:
     mov eax, edi
     cmp al, '-'
     je .decide
+    lea rdx, [hand]
+    cmp byte [rdx+r13], 0
+    jne .yours
     mov rcx, [parts+1*8]
     cmp al, [rcx]
     je .decide
+.yours:
     cmp dword [again], 0
     jne .decide
     inc qword [nyours]
@@ -3047,6 +3220,9 @@ redo:
     jmp .write
 .stays:
     ; and by the same rule? then it's all there
+    lea rdx, [hand]
+    cmp byte [rdx+r13], 0
+    jne .write
     mov rcx, [parts+7*8]
     lea rdx, [rule]
     call is_field
@@ -3080,7 +3256,7 @@ redo:
     say "  "
     mov rcx, [nyours]
     call print_dec
-    say " have a pick that isn't from the log, so it's yours and stays (again=1 does those too)", 13, 10
+    say " have a pick that's yours, so it stays (again=1 does those too)", 13, 10
 .mine:
     cmp qword [nwithout], 0
     je .all
