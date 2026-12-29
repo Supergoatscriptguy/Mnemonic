@@ -2,7 +2,8 @@
 ; reply is kept or none is, and what's kept goes in out= right away.
 ; pick chat and pickgui are both a front end to this. in order:
 ;   live_args, live_open
-;   a message in line/linelen, live_say, live_feed, live_reply for each of them
+;   a message in line/linelen, live_say, live_feed, live_reply for each of them, or live_all
+;     for all of them at once (lockstep=1)
 ;   live_keep, or live_none and live_reply again. live_put is for a reply from
 ;   somewhere else, live_drop gives up on the message
 ;   live_close
@@ -14,6 +15,9 @@
 ; deleted from out= by hand the numbers don't fit any more and can come twice: the last one
 ; counts then, and how it starts tells if a line is still about that reply
 ; stop_flag gets live_feed and live_reply to give up, live_undo takes the message back
+; lockstep=1 runs the replies side by side, a token each at a time: the weights come out of
+; ram once for all of them. every reply has random numbers of its own then, so a seed= gives
+; other replies than without it, except the first one
 ; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -40,11 +44,13 @@ k_temp   db "temp", 0
 k_topp   db "top_p", 0
 k_seed   db "seed", 0
 k_thr    db "threads", 0
+k_lock   db "lockstep", 0
 d_tok    db "datasets\tokenizer.bin", 0
 e_n      db "n= is 1 to 9, max= at least 1", 0
 e_tok    db "can't load the tokenizer", 0
 e_hash   db "the model was made with a different tokenizer", 0
 e_write  db "can't write the file", 0
+e_mem    db "not enough memory for all the replies at once, leave lockstep= out", 0
 s_src    db ".src", 0
 w_model  db "model", 0
 w_helper db "helper", 0
@@ -86,6 +92,19 @@ clen     resq SLOTS             ; both grow as a reply comes in, in this order
 cntok    resq SLOTS
 spare    resq SLOTS * 2
 ccut     resd SLOTS
+; lockstep=1: every reply on the way
+global lockstep, rdone
+lockstep resd 1
+rdone    resd SLOTS             ; written to the end
+lrng     resb MAXLANE * RNG_SIZE
+lrec     resw MAXLANE * PENWIN  ; recent, each its own
+lnum     resq MAXLANE           ; tokens so far
+lend     resq MAXLANE           ; end of the text so far
+llog     resq MAXLANE           ; the logits for its next token
+ltok     resd MAXLANE           ; that token
+lact     resd MAXLANE           ; the ones still going, and what goes in next for each
+lnext    resd MAXLANE
+nact     resq 1
 ; the exchanges the model has in context, the way they go in out=
 xtext    resq 1
 xends    resq MAXTURN           ; where each one's text ends
@@ -129,6 +148,13 @@ live_args:
     mov [maxgen], rax
     test rax, rax
     jle .bad
+    lea rcx, [k_lock]
+    xor edx, edx
+    call cfg_int
+    test rax, rax
+    setnz al
+    movzx eax, al
+    mov [lockstep], eax
     add rsp, 40
     ret
 .bad:
@@ -187,6 +213,15 @@ live_open:
     mov word [rax], 10 | 10 << 8 ; sync can put these in front
     add rax, 2
     mov [xtext], rax
+    mov rcx, [ncand]            ; room to keep what the cache had for every reply
+    mov rdx, [maxgen]
+    call eng_lanes
+    xor eax, 1
+    test eax, [lockstep]        ; without lockstep it can do without
+    jz .lanes
+    lea rcx, [e_mem]
+    call fatal
+.lanes:
 
     ; what's in out= already stays, we only add to the end
     mov rcx, [outpath]
@@ -217,6 +252,10 @@ live_say:
     sub rsp, 32
     xor r13d, r13d
     mov qword [nones], 0
+    lea rdi, [lane_pos]         ; the last replies' are no use after another message
+    xor eax, eax
+    mov ecx, MAXLANE
+    rep stosq
     ; <|user|> the line <|end|> <|assistant|>
     mov rdi, [toks]
     mov word [rdi], TOK_USER
@@ -280,26 +319,15 @@ live_say:
 ; one. eax = 0 if it got stopped
 global live_feed
 live_feed:
-    sub rsp, 40
-.f:
-    xor eax, eax
-    cmp dword [stop_flag], 0
-    jne .out
-    mov rcx, [eng+EN_POS]
-    mov rax, [nhist]
-    dec rax
-    cmp rcx, rax
-    jae .fed
-    mov rax, [hist]
-    movzx ecx, word [rax+rcx*2]
-    xor edx, edx
-    call eng_step
-    jmp .f
-.fed:
-    mov eax, 1
-.out:
-    add rsp, 40
-    ret
+    mov rax, [eng+EN_POS]
+    mov rdx, [nhist]
+    dec rdx
+    xor r8d, r8d
+    sub rdx, rax
+    cmovb rdx, r8
+    mov rcx, [hist]
+    lea rcx, [rcx+rax*2]
+    jmp eng_feed
 
 ; ecx = which reply, from 0. samples it into cbuf, clen, cntok and ccut.
 ; eax = 0 if it got stopped
@@ -308,6 +336,8 @@ live_reply:
     push rbx
     sub rsp, 32
     mov ebx, ecx
+    lea rax, [lane_pos]
+    mov qword [rax+rbx*8], 0
     mov rax, [nhist]
     dec rax
     mov [eng+EN_POS], rax       ; each one starts again from the prompt
@@ -333,6 +363,9 @@ live_reply:
     sub rax, rcx
     lea rcx, [clen]
     mov [rcx+rbx*8], rax
+    mov ecx, ebx                ; the next one writes over what the cache has for it
+    mov rdx, [nhist]
+    call lane_save
     mov eax, 1
 .out:
     add rsp, 32
@@ -497,11 +530,15 @@ live_keep:
     sub rsp, 32
     mov ebx, ecx
     inc qword [kept]
-    ; the cache has the last reply after the prompt, not this one. rewind to the
-    ; prompt and the next turn runs it
-    mov rax, [nhist]
-    dec rax
+    ; the cache has the last reply after the prompt, not this one. one of the model's own
+    ; gets its rows back. for anything else rewind to the prompt and the next turn runs it
+    mov rdx, [nhist]
+    lea rax, [rdx-1]
     mov [eng+EN_POS], rax
+    cmp rbx, [ncand]
+    jae .rows
+    call lane_back
+.rows:
     lea rcx, [cntok]
     mov rcx, [rcx+rbx*8]
     mov rax, [eng+EN_T]         ; its <|end|> has to fit too
@@ -517,6 +554,10 @@ live_keep:
     lea rdi, [rdx+rax*2]
     add rax, rcx
     rep movsw
+    cmp [eng+EN_POS], rax       ; not more than what stays of it
+    jbe .fits
+    mov [eng+EN_POS], rax
+.fits:
     cmp rax, [eng+EN_T]
     jae .full
     mov word [rdi], TOK_END
@@ -742,6 +783,251 @@ reply:
     pop r14
     pop r13
     pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; all n replies side by side, into the slots 0 to n - 1 the way live_reply does it, and rdone
+; as each one is through. eax = 0 if it got stopped
+global live_all
+live_all:
+    mov rax, [nhist]
+    dec rax
+    mov [eng+EN_POS], rax
+    mov rcx, [hist]
+    movzx ecx, word [rcx+rax*2]
+; the same after a prompt that's in the kv cache up to its last token, ecx. ctok can be 0
+global replies
+replies:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov edx, 1
+    call eng_step
+    mov r15, [eng+EN_POS]       ; tokens in the prompt
+    xor ebx, ebx
+.lane:
+    mov ecx, ebx
+    mov rdx, r15
+    call lane_save
+    xor eax, eax
+    lea rcx, [clen]
+    mov [rcx+rbx*8], rax
+    lea rcx, [cntok]
+    mov [rcx+rbx*8], rax
+    lea rcx, [lnum]
+    mov [rcx+rbx*8], rax
+    lea rcx, [ccut]
+    mov [rcx+rbx*4], eax
+    lea rcx, [rdone]
+    mov [rcx+rbx*4], eax
+    imul rax, rbx, REPMAX
+    add rax, [cbuf]
+    lea rcx, [lend]
+    mov [rcx+rbx*8], rax
+    lea rcx, [llog]
+    mov rax, [eng+EN_LOGITS]    ; the same first ones for all
+    mov [rcx+rbx*8], rax
+    lea rcx, [lact]
+    mov [rcx+rbx*4], ebx
+    mov rdx, [rng]              ; similar seeds are fine, see rng_seed
+    add rdx, rbx
+    imul rcx, rbx, RNG_SIZE
+    lea rax, [lrng]
+    add rcx, rax
+    call rng_seed
+    inc ebx
+    cmp rbx, [ncand]
+    jb .lane
+    mov [nact], rbx
+    lea rsi, [rng]              ; the first one goes on with ours
+    lea rdi, [lrng]
+    mov ecx, RNG_SIZE
+    rep movsb
+
+.round:
+    cmp dword [stop_flag], 0
+    jne .stop
+    lea rcx, [draw]
+    xor edx, edx
+    mov r8, [nact]
+    mov r9d, 1
+    call par_for
+    xor ebx, ebx                ; which of the ones that still go
+    xor r14d, r14d              ; how many go on
+.next:
+    cmp rbx, [nact]
+    jae .step
+    lea rax, [lact]
+    mov r12d, [rax+rbx*4]
+    inc ebx
+    lea rax, [ltok]
+    mov r13d, [rax+r12*4]
+    cmp r13d, SPECIAL0
+    jae .end
+    lea rax, [lnum]
+    mov r8, [rax+r12*8]
+    cmp r8, [maxgen]
+    jae .cut
+    imul rdx, r12, REPMAX
+    add rdx, [cbuf]
+    lea rax, [lend]
+    mov rdi, [rax+r12*8]
+    lea rax, [rdi+4096]
+    sub rax, rdx
+    cmp rax, REPMAX
+    ja .cut
+    mov rax, r8
+    and eax, PENWIN - 1
+    imul rcx, r12, PENWIN
+    add rax, rcx
+    lea rcx, [lrec]
+    mov [rcx+rax*2], r13w
+    mov rcx, [ctok]
+    test rcx, rcx
+    jz .nt
+    mov rax, [eng+EN_T]
+    imul rax, r12
+    add rax, r8
+    mov [rcx+rax*2], r13w
+.nt:
+    lea rax, [lnum]
+    inc qword [rax+r12*8]
+    mov ecx, r13d
+    call tok_bytes
+    mov rsi, rax
+    mov rcx, rdx
+    rep movsb
+    lea rax, [lend]
+    mov [rax+r12*8], rdi
+    call .len
+    lea rax, [lnum]
+    mov rdx, [rax+r12*8]
+    lea rax, [cntok]
+    mov [rax+r12*8], rdx
+    lea rax, [lane_pos]
+    mov rax, [rax+r12*8]
+    cmp rax, [eng+EN_T]
+    jae .cut
+    lea rax, [lact]
+    mov [rax+r14*4], r12d
+    lea rax, [lnext]
+    mov [rax+r14*4], r13d
+    inc r14d
+    jmp .next
+.cut:
+    lea rax, [ccut]
+    mov dword [rax+r12*4], 1
+    imul rcx, r12, REPMAX
+    add rcx, [cbuf]
+    lea rax, [lend]
+    mov rdx, [rax+r12*8]
+    call whole
+    mov rdi, rax
+    call .len
+.end:
+    lea rax, [rdone]
+    mov dword [rax+r12*4], 1
+    jmp .next
+.step:
+    mov [nact], r14
+    test r14, r14
+    jz .done
+    lea rcx, [lact]
+    lea rdx, [lnext]
+    mov r8, r14
+    mov r9, r15
+    call lane_step
+    mov rax, [eng_blog]
+    mov rdx, [eng+EN_V]
+    lea r8, [lact]
+    lea r9, [llog]
+    xor ecx, ecx
+.row:
+    mov r10d, [r8+rcx*4]
+    mov [r9+r10*8], rax
+    lea rax, [rax+rdx*4]
+    inc ecx
+    cmp rcx, r14
+    jb .row
+    jmp .round
+.done:
+    lea rsi, [lrng]
+    lea rdi, [rng]
+    mov ecx, RNG_SIZE
+    rep movsb
+    mov eax, 1
+    jmp .out
+.stop:
+    xor eax, eax
+.out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+; lane r12's text goes to rdi now
+.len:
+    imul rdx, r12, REPMAX
+    add rdx, [cbuf]
+    mov rax, rdi
+    sub rax, rdx
+    lea rdx, [clen]
+    mov [rdx+r12*8], rax
+    ret
+
+; par_for callback: the next token of lact's [rdx, r8)
+draw:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rbx, rdx
+    mov rsi, r8
+.n:
+    cmp rbx, rsi
+    jae .done
+    lea rax, [lact]
+    mov edi, [rax+rbx*4]
+    imul rcx, rdi, PENWIN * 2
+    lea rax, [lrec]
+    add rcx, rax
+    lea rax, [lnum]
+    mov rax, [rax+rdi*8]
+    mov edx, PENWIN
+    cmp rax, rdx
+    cmovb rdx, rax
+    lea rax, [llog]
+    mov r8, [rax+rdi*8]
+    call pen_from
+    mov rcx, rdi
+    shl rcx, 5
+    lea rax, [lrng]
+    add rcx, rax
+    lea rax, [llog]
+    mov rdx, [rax+rdi*8]
+    mov r8, [eng+EN_V]
+    imul r8, rdi
+    shl r8, 2
+    add r8, [lane_probs]
+    call samp_from
+    lea rcx, [ltok]
+    mov [rcx+rdi*4], eax
+    inc rbx
+    jmp .n
+.done:
+    vzeroupper
+    add rsp, 32
     pop rdi
     pop rsi
     pop rbx

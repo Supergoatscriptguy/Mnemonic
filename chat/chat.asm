@@ -321,23 +321,20 @@ converse:
     test eax, eax
     jnz .cancel
     mov r13, [eng+EN_POS]       ; where this turn starts
-    xor esi, esi
-.f:
-    cmp dword [stop_flag], 0
-    jne .undo
-    cmp rsi, r12
-    jae .gen
-    lea rax, [toks]
-    movzx ecx, word [rax+rsi*2]
-    lea rdx, [rsi+1]
-    xor eax, eax
-    cmp rdx, r12
-    sete al                     ; logits only for the last one
-    mov edx, eax
-    call step
-    inc rsi
-    jmp .f
-.undo:
+    mov rdi, [hist]
+    lea rdi, [rdi+r13*2]
+    lea rsi, [toks]
+    mov rcx, r12
+    rep movsw
+    lea rax, [r13+r12]
+    mov [nhist], rax
+    lea rcx, [toks]
+    mov rdx, r12
+    mov r8d, 1                  ; logits only for the last one
+    call eng_feed
+    test eax, eax
+    jnz .gen
+    ; stopped
     mov [eng+EN_POS], r13       ; the cache just gets written over
     mov [nhist], r13
 .cancel:
@@ -447,20 +444,17 @@ step:
 ; eax = 1 if ctrl+c got in the way, then the rest waits for the next message
 catchup:
     sub rsp, 40
-.n:
-    xor eax, eax
-    mov rcx, [eng+EN_POS]
-    cmp rcx, [nhist]
-    jae .done
+    mov rax, [eng+EN_POS]
+    mov rdx, [nhist]
+    sub rdx, rax
+    mov rcx, [hist]
+    lea rcx, [rcx+rax*2]
     mov eax, 1
-    cmp dword [stop_flag], 0
-    jne .done
-    mov rax, [hist]
-    movzx ecx, word [rax+rcx*2]
-    xor edx, edx
-    call eng_step
-    jmp .n
+    jbe .done
+    xor r8d, r8d
+    call eng_feed
 .done:
+    xor eax, 1
     add rsp, 40
     ret
 
@@ -642,39 +636,15 @@ evaluate:
 .row:
     cmp rbx, r12
     jae .done
-    call eng_reset
-    mov rdi, [eng+EN_T]
-    add rdi, [rsp+56]
-    imul rdi, rbx
-    lea rdi, [rsi+rdi*2]        ; row start: T + 1 tokens from here
-    xor ecx, ecx
-.t:
-    cmp rcx, [eng+EN_T]
-    jae .rn
-    mov [rsp+48], rcx
-    movzx ecx, word [rdi+rcx*2]
-    and ecx, MASKBIT - 1
-    mov edx, 1
-    call eng_step
-    inc r14
-    mov rcx, [rsp+48]
-    movzx edx, word [rdi+rcx*2+2]   ; the target
-    test r15, r15
-    jz .count
-    test edx, MASKBIT
-    jz .next
-.count:
-    and edx, MASKBIT - 1
-    mov ecx, edx
-    call eng_nll
-    addsd xmm0, [rsp+32]
-    movsd [rsp+32], xmm0
-    inc r13
-.next:
-    mov rcx, [rsp+48]
-    inc rcx
-    jmp .t
-.rn:
+    mov rcx, [eng+EN_T]
+    add rcx, [rsp+56]
+    imul rcx, rbx
+    lea rcx, [rsi+rcx*2]        ; row start: T + 1 tokens from here
+    lea rdx, [rsp+32]
+    mov r8, r15
+    call eng_eval
+    add r13, rax
+    add r14, [eng+EN_T]
     inc rbx
     jmp .row
 .done:

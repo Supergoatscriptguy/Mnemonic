@@ -3,6 +3,7 @@
 
 extern live_args, live_open, live_say, live_feed, live_reply, live_keep, live_none
 extern live_drop, live_put, live_empty, live_undo, live_new, live_close
+extern live_all, replies, lockstep, rdone
 extern load_model, reply, whole, blank, message
 extern rng, tctx, toks, maxgen, ncand, outpath, line, linelen
 extern cbuf, clen, cntok, ccut, nx, hist, nhist

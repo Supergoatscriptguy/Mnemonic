@@ -2,6 +2,7 @@
 ; key or a click keeps the best one, and what you keep goes in out= right away.
 ;   bin\pickgui [model=models\mnemonic-755m-q8.mnm] [out=datasets\chat\picks.txt]
 ;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
+;       [lockstep=1] (all the replies grow at once, together they're there a lot sooner)
 ;       [helper=huihui_ai/gemma-4-abliterated:12b] [helper_port=11434] [helper_gpu=1]
 ;       [questions=datasets\chat\questions.docs]
 ;   bin\pickgui script=x.txt ...       nothing on the screen, see "script=" at the end
@@ -722,6 +723,8 @@ work:
     call time_now
     mov [t_round], rax
     mov dword [reading], 0
+    cmp dword [lockstep], 0
+    jne .all
     xor ebx, ebx
 .r:
     mov [wcur], ebx
@@ -732,8 +735,13 @@ work:
     inc ebx
     cmp rbx, [ncand]
     jb .r
+.good:
     mov edx, 1
     jmp .done
+.all:
+    call live_all
+    test eax, eax
+    jnz .good
 .stopped:
     xor edx, edx
 .done:
@@ -2303,6 +2311,9 @@ round:
     mov ecx, 9
     rep stosq
     lea rdi, [ccut]
+    mov ecx, 9
+    rep stosd
+    lea rdi, [rdone]
     mov ecx, 9
     rep stosd
     mov [speed], rax
@@ -4221,6 +4232,16 @@ draw_card:
     mov r12d, 2
     cmp dword [state], S_GEN
     jne .hot
+    cmp dword [lockstep], 0
+    je .turns
+    cmp dword [helping], 0
+    jne .turns
+    mov r12d, [reading]         ; all at once
+    xor r12d, 1
+    lea rax, [rdone]
+    add r12d, [rax+rbx*4]
+    jmp .st
+.turns:
     cmp ebx, [wcur]
     jb .st
     mov r12d, 0
@@ -4829,6 +4850,14 @@ draw_box:
     jne .stopping
     cmp dword [reading], 0
     jne .reading
+    cmp dword [lockstep], 0
+    je .inturn
+    wput "Writing all "
+    mov rdx, [ncand]
+    call wdec
+    wput " replies"
+    jmp .tries
+.inturn:
     wput "Writing reply "
     mov edx, [wcur]
     inc edx
@@ -4836,6 +4865,7 @@ draw_box:
     wput " of "
     mov rdx, [ncand]
     call wdec
+.tries:
     cmp dword [tries], 0
     je .say
     wput ", second try"

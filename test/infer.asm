@@ -2,6 +2,7 @@
 ;  - int8 and int4 matrix x vector on every dot product path the cpu has: the
 ;    same bits on all of them, and the exact integer math done in f64 agrees
 ;  - exp8 against the x87's exp
+;  - tokens in passes and replies in lanes against one token at a time: the same bits
 ;  - the whole forward pass on the cpu (f32 weights, one token at a time through
 ;    the kv cache) against the gpu's forward pass, on a small random model
 ; uses: gpu\cuda gpu\kernels model\model chat\quant chat\kernels chat\engine
@@ -16,6 +17,10 @@ bits 64
 R   equ 256                     ; test matrix
 C   equ 768
 TT  equ 64                      ; the small model's context
+BCTX equ 64                      ; the other small model, all on the cpu (bhead has the rest)
+BV  equ 512
+KVB equ 2 * BCTX * 128 * 4        ; bytes of k in its cache, and of v
+LSTEPS equ 10
 
 section .rdata
 align 8
@@ -43,7 +48,20 @@ m_ref4f  db "q4, fitted scales: = the same integer math in f64 (max rel diff)", 
 m_err4f  db "q4, fitted scales: against the f32 product (relative)", 0
 m_sse4f  db "q4, fitted scales: squared weight error / max/7's", 0
 m_exp    db "exp8 against x87 exp, -20..20 (max rel err)", 0
+m_bf     db "f32: passes and lanes = one token at a time, the same bits", 0
+m_b8     db "q8: passes and lanes = one token at a time, on every path", 0
+m_b4     db "q4: passes and lanes = one token at a time, on every path", 0
+align 8
+m_b      dq m_bf, m_b8, m_b4
+bhead    dq MF_MAGIC_V, 2, 256, 4, 2, 64, 384, BV, BCTX
+         dq 10000.0
+bshape   dd BV, 256, 512, 256, 256, 256, 768, 256, 256, 384     ; E, then the layers, rows x cols
+         dd 512, 256, 256, 256, 768, 256, 256, 384, 0
+bsizes   dd 2, 3, 5, 8, 31, 32, 0
 m_fwd    db "cpu forward (f32, kv cache) = gpu forward, max |diff| / max |logit|", 0
+
+section .data
+bpath    db "scratch\tinyb0.mnm", 0
 
 section .bss
 alignb 32
@@ -68,6 +86,18 @@ mb       resb MB_SIZE
 hp       resq 1                 ; host params / logits
 htok     resq 1
 glog     resq 1
+diffs    resq 1                 ; places where the bits weren't the same
+blog     resq 1                 ; logits one token at a time, [BCTX][BV]
+llog     resq 1                 ; and the lanes', [3][LSTEPS][BV]
+kvold    resq 1
+bsum     resq 1
+bsums    resq 2                 ; the loss over all targets, over the marked ones
+bcnts    resq 2
+bmx      resb MX_SIZE
+brow     resd 1024
+lwho     resd 3
+lnew     resd 3
+btok     resw BCTX + 1
 
 section .text
 
@@ -97,6 +127,7 @@ start:
 .p:
     call t_matvec
     call t_exp
+    call t_batch
     call gpu_init
     call t_forward
     jmp t_done
@@ -554,6 +585,464 @@ cmpd:
     call t_okf
     add rsp, 48
     pop rbx
+    ret
+
+; ---- many tokens at once against eng_step, on a small random model in every format and on
+; every dot product path. all of it has to be the same bits: the kv cache, the logits,
+; the loss. then the same for lanes
+t_batch:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    sub rsp, 40
+    mov ecx, BCTX * BV * 4
+    call mem_alloc
+    mov [blog], rax
+    mov ecx, 3 * LSTEPS * BV * 4
+    call mem_alloc
+    mov [llog], rax
+    mov ecx, KVB * 2
+    call mem_alloc
+    mov [kvold], rax
+    ; random tokens, about half of them with the mark of a training target
+    xor ebx, ebx
+.tk:
+    lea rcx, [rng]
+    call rng_next
+    shr rax, 20
+    and eax, 0x8000 | BV - 1
+    lea rdx, [btok]
+    mov [rdx+rbx*2], ax
+    inc ebx
+    cmp ebx, BCTX + 1
+    jb .tk
+    xor r12d, r12d              ; QT_*
+.type:
+    mov ecx, r12d
+    call bmodel
+    lea rcx, [bpath]
+    call eng_load
+    mov qword [diffs], 0
+    xor r13d, r13d              ; dot product path
+.path:
+    mov ecx, r13d
+    call kern_set
+    call plain
+    lea r14, [bsizes]
+.size:
+    mov eax, [r14]
+    test eax, eax
+    jz .lanes
+    mov [eng_batch], rax
+    call bwipe
+    lea rcx, [btok]
+    mov edx, BCTX
+    mov r8d, 1
+    call eng_feed
+    mov rsi, [eng+EN_LOGITS]
+    mov rdi, [blog]
+    add rdi, (BCTX - 1) * BV * 4
+    mov ecx, BV * 4
+    call differ
+    call kvdiffer
+    ; its loss, all the targets and only the marked ones
+    xor ebx, ebx
+.ev:
+    mov qword [bsum], 0
+    lea rcx, [btok]
+    lea rdx, [bsum]
+    mov r8d, ebx
+    call eng_eval
+    lea rcx, [bcnts]
+    cmp rax, [rcx+rbx*8]
+    setne al
+    movzx eax, al
+    add [diffs], rax
+    lea rcx, [bsums]
+    mov rax, [rcx+rbx*8]
+    cmp rax, [bsum]
+    setne al
+    movzx eax, al
+    add [diffs], rax
+    inc ebx
+    cmp ebx, 2
+    jb .ev
+    add r14, 4
+    jmp .size
+.lanes:
+    mov ecx, 3
+    mov edx, LSTEPS
+    call eng_lanes
+    mov ebx, 40                 ; prompts of every length mod 4
+.pl:
+    mov ecx, ebx
+    call lanes3
+    inc ebx
+    cmp ebx, 44
+    jb .pl
+    inc r13d
+    test r12d, r12d             ; f32 has only one
+    jz .checked
+    cmp r13, [paths]
+    jb .path
+.checked:
+    xor ecx, ecx
+    cmp qword [diffs], 0
+    sete cl
+    lea rdx, [m_b]
+    mov rdx, [rdx+r12*8]
+    call t_ok
+    inc r12d
+    cmp r12d, 3
+    jb .type
+    call kern_pick
+    add rsp, 40
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; ecx = QT_*. writes the model, weights normal * 0.05 and norms 1 + 0.3 n
+bmodel:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov r12d, ecx
+    add cl, '0'
+    mov [bpath+13], cl          ; (the last model's file is still mapped)
+    mov ecx, 1 << 23
+    call mem_alloc
+    mov r15, rax
+    mov rdi, rax
+    lea rsi, [bhead]
+    mov ecx, MF_QT
+    rep movsb
+    mov [r15+MF_QT], r12
+    lea rsi, [r15+MF_SIZE]
+    lea r14, [bshape]
+.mat:
+    mov ecx, [r14]
+    test ecx, ecx
+    jz .norms
+    mov edx, [r14+4]
+    lea rdi, [bmx]
+    mov r8d, r12d
+    call eng_mx
+    mov r13, rax                ; the next one
+    xor ebx, ebx
+.row:
+    xor esi, esi
+.w:
+    lea rcx, [rng]
+    call rng_normal
+    mulsd xmm0, [c_w]
+    cvtsd2ss xmm0, xmm0
+    lea rax, [brow]
+    movss [rax+rsi*4], xmm0
+    inc esi
+    cmp rsi, [bmx+MX_C]
+    jb .w
+    lea rcx, [brow]
+    mov rdx, [bmx+MX_C]
+    mov r8, rdx
+    imul r8, rbx                ; weights before this row
+    mov r9, [bmx+MX_S]
+    cmp r12d, QT_Q8
+    je .q8
+    ja .q4
+    mov rsi, rcx
+    mov rdi, [bmx+MX_Q]
+    lea rdi, [rdi+r8*4]
+    mov ecx, edx
+    rep movsd
+    jmp .next
+.q8:
+    add r8, [bmx+MX_Q]
+    lea r9, [r9+rbx*4]
+    call q8_row
+    jmp .next
+.q4:
+    mov rax, r8
+    shr rax, 3
+    add r9, rax
+    shr r8, 1
+    add r8, [bmx+MX_Q]
+    call q4_row
+.next:
+    inc ebx
+    cmp rbx, [bmx+MX_R]
+    jb .row
+    mov rsi, r13
+    add r14, 8
+    jmp .mat
+.norms:
+    xor ebx, ebx
+.n:
+    lea rcx, [rng]
+    call rng_normal
+    mulsd xmm0, [c_nw]
+    addsd xmm0, [c_one]
+    cvtsd2ss xmm0, xmm0
+    movss [rsi+rbx*4], xmm0
+    inc ebx
+    cmp ebx, 5 * 256
+    jb .n
+    lea rbx, [rsi+5*256*4]
+    sub rbx, r15
+    lea rcx, [bpath]
+    call file_create
+    mov rsi, rax
+    mov rcx, rax
+    mov rdx, r15
+    mov r8, rbx
+    call file_write
+    mov rcx, rsi
+    call file_close
+    mov rcx, r15
+    call mem_free
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; an empty kv cache, really empty
+bwipe:
+    push rdi
+    sub rsp, 32
+    call eng_reset
+    xor eax, eax
+    mov rdi, [eng+EN_KC]
+    mov ecx, KVB
+    rep stosb
+    mov rdi, [eng+EN_VC]
+    mov ecx, KVB
+    rep stosb
+    add rsp, 32
+    pop rdi
+    ret
+
+; every token by itself: what the rest gets compared with
+plain:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    call bwipe
+    xorpd xmm0, xmm0
+    movsd [bsums], xmm0
+    movsd [bsums+8], xmm0
+    mov qword [bcnts], 0
+    mov qword [bcnts+8], 0
+    xor ebx, ebx
+.t:
+    lea rax, [btok]
+    movzx ecx, word [rax+rbx*2]
+    and ecx, 0x7fff
+    mov edx, 1
+    call eng_step
+    mov rsi, [eng+EN_LOGITS]
+    imul rdi, rbx, BV * 4
+    add rdi, [blog]
+    mov ecx, BV
+    rep movsd
+    lea rax, [btok]
+    movzx esi, word [rax+rbx*2+2]
+    mov ecx, esi
+    and ecx, 0x7fff
+    call eng_nll
+    movapd xmm1, xmm0
+    addsd xmm1, [bsums]
+    movsd [bsums], xmm1
+    inc qword [bcnts]
+    test esi, 0x8000
+    jz .no
+    addsd xmm0, [bsums+8]
+    movsd [bsums+8], xmm0
+    inc qword [bcnts+8]
+.no:
+    inc ebx
+    cmp ebx, BCTX
+    jb .t
+    call kvkeep
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+kvkeep:
+    push rsi
+    push rdi
+    mov rsi, [eng+EN_KC]
+    mov rdi, [kvold]
+    mov ecx, KVB
+    rep movsb
+    mov rsi, [eng+EN_VC]
+    mov ecx, KVB
+    rep movsb
+    pop rdi
+    pop rsi
+    ret
+
+kvdiffer:
+    push rsi
+    push rdi
+    mov rsi, [eng+EN_KC]
+    mov rdi, [kvold]
+    mov ecx, KVB
+    call differ
+    mov rsi, [eng+EN_VC]
+    mov rdi, [kvold]
+    add rdi, KVB
+    mov ecx, KVB
+    call differ
+    pop rdi
+    pop rsi
+    ret
+
+; counts it if the ecx bytes at rsi and rdi aren't the same
+differ:
+    repe cmpsb
+    setne al
+    movzx eax, al
+    add [diffs], rax
+    ret
+
+; ecx = tokens in the prompt. three lanes go on from it with different tokens, the last one
+; stops first. then the same by hand, on the kv cache
+lanes3:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rcx
+    call .prompt
+    xor esi, esi
+.save:
+    mov ecx, esi
+    mov rdx, rbx
+    call lane_save
+    inc esi
+    cmp esi, 3
+    jb .save
+    xor r12d, r12d              ; step
+.step:
+    xor esi, esi
+.l:
+    mov eax, LSTEPS
+    sub eax, esi
+    cmp r12d, eax
+    jae .go
+    lea rax, [lwho]
+    mov [rax+rsi*4], esi
+    mov ecx, esi
+    call .tok
+    lea rcx, [lnew]
+    mov [rcx+rsi*4], eax
+    inc esi
+    cmp esi, 3
+    jb .l
+.go:
+    lea rcx, [lwho]
+    lea rdx, [lnew]
+    mov r8, rsi
+    mov r9, rbx
+    call lane_step
+    ; their logits, [lane][step]
+    mov rdx, [eng_blog]
+    xor r8d, r8d
+.k:
+    imul edi, r8d, LSTEPS
+    add edi, r12d
+    imul edi, edi, BV * 4
+    add rdi, [llog]
+    push rsi
+    mov rsi, rdx
+    mov ecx, BV
+    rep movsd
+    mov rdx, rsi
+    pop rsi
+    inc r8d
+    cmp r8d, esi
+    jb .k
+    inc r12d
+    cmp r12d, LSTEPS
+    jb .step
+    xor r13d, r13d              ; lane
+.back:
+    call .prompt
+    mov ecx, r13d
+    mov rdx, rbx
+    call lane_back
+    xor eax, 1
+    add [diffs], rax
+    call kvkeep
+    call .prompt
+    xor r12d, r12d
+.hand:
+    mov ecx, r13d
+    call .tok
+    mov ecx, eax
+    mov edx, 1
+    call eng_step
+    mov rsi, [eng+EN_LOGITS]
+    imul edi, r13d, LSTEPS
+    add edi, r12d
+    imul edi, edi, BV * 4
+    add rdi, [llog]
+    mov ecx, BV * 4
+    call differ
+    inc r12d
+    mov eax, LSTEPS
+    sub eax, r13d
+    cmp r12d, eax
+    jb .hand
+    call kvdiffer
+    inc r13d
+    cmp r13d, 3
+    jb .back
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+; just the prompt in the cache
+.prompt:
+    sub rsp, 40
+    call bwipe
+    lea rcx, [btok]
+    mov rdx, rbx
+    xor r8d, r8d
+    call eng_feed
+    add rsp, 40
+    ret
+; eax = lane ecx's token at step r12
+.tok:
+    lea rax, [btok]
+    lea rdx, [rbx+r12]
+    movzx eax, word [rax+rdx*2]
+    add eax, ecx
+    and eax, BV - 1
     ret
 
 ; ---- exp8 over -20..20 against x87

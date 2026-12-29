@@ -1,10 +1,12 @@
 ; cpu inference: the model file, the matrices in memory, the engine.
 ; include after lib.inc
 
-extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec
-extern kern_pick, kern_set, kern_name, mv_run, exp8
+extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec, qx_step
+extern kern_pick, kern_set, kern_name, mv_run, mm_put, mm_run, exp8
 extern eng_load, eng_reset, eng_step, eng_nll, eng, eng_mx
-extern samp_pick, samp_penalize, samp_temp, samp_topp, samp_rep
+extern eng_feed, eng_eval, eng_batch, eng_blog
+extern eng_lanes, lane_save, lane_back, lane_step, lane_pos, lane_probs
+extern samp_pick, samp_penalize, samp_temp, samp_topp, samp_rep, samp_from, pen_from
 
 ; model file: this header, then the tensors, each starting on 64 bytes:
 ;   E [V][D]                                  (tied: input embedding and output)
@@ -34,6 +36,8 @@ QT_F32     equ 0
 QT_Q8      equ 1
 QT_Q4      equ 2
 GROUP      equ 32               ; q4 weight groups, and activation groups
+MAXB       equ 32               ; vectors at once in mm_run, a multiple of 4
+MAXLANE    equ 9                ; replies at once
 
 ; a matrix in memory
 MX_Q       equ 0                ; weights

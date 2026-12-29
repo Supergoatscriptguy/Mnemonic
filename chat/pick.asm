@@ -2,6 +2,8 @@
 ; the picks become fine-tuning data.
 ;   bin\pick gen model=x.mnm prompts=x.docs out=set.cand     sample the replies
 ;       [n=3] [count=500] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
+;       [lockstep=1] (all the replies to a question side by side, a lot faster. the same seed
+;       gives other replies then, only the first one stays)
 ;   bin\pick gen via=mnemonic:755m prompts=x.docs out=set.cand     the same, but a model
 ;       server writes the replies, many at a time
 ;       [ctx=] (the model's context, it asks the server if you don't say, up to 8192)
@@ -22,7 +24,7 @@
 ;       [which=] [again=1] (also where the pick is yours now)
 ;   bin\pick export set.cand out.txt   the picked ones, for chatdocs
 ;   bin\pick chat model=x.mnm out=file.txt           talk to it, choosing every reply
-;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
+;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=] [lockstep=1]
 ; gen can be stopped (ctrl+c) and run again, it carries on. a count= bigger than
 ; before adds more. the picks go in set.picks, next to set.cand.
 ; judge only does the questions without a pick and can be stopped the same way, every
@@ -82,6 +84,7 @@ k_topp   db "top_p", 0
 k_width  db "width", 0
 k_thr    db "threads", 0
 k_via    db "via", 0
+k_lock   db "lockstep", 0
 k_tok    db "tok", 0
 d_tok    db "datasets\tokenizer.bin", 0
 s_gen    db "gen", 0
@@ -97,7 +100,8 @@ e_tok    db "can't load the tokenizer", 0
 e_n      db "n= is 1 to 9, max= and count= at least 1", 0
 e_cand   db "not a candidates file", 0
 e_read   db "can't read the candidates file", 0
-e_diff   db "out= was made with other settings (n, max, temp, top_p, seed or ctx), use another name", 0
+e_diff   db "out= was made with other settings (n, max, temp, top_p, seed, lockstep or ctx), use another name", 0
+e_mem    db "not enough memory for all the replies at once, leave lockstep= out", 0
 e_other  db "out= was made with another model or prompts file, use another name", 0
 e_docs   db "prompts= has to be a chat .docs file", 0
 e_write  db "can't write the file", 0
@@ -526,6 +530,29 @@ generate:
     dec rax
     cmp rax, 9
     jae .badn
+    lea rcx, [k_lock]
+    mov rdx, [hdr+CH_LOCK]
+    call cfg_int
+    xor ecx, ecx
+    cmp qword [via], 0
+    cmovne rax, rcx             ; a server does that by itself
+    test rax, rax
+    setnz cl
+    mov [lockstep], ecx
+    test ecx, ecx
+    jz .single
+    mov rcx, [ncand]
+    mov rdx, [maxgen]
+    call eng_lanes
+    test eax, eax
+    jnz .lanes
+    lea rcx, [e_mem]
+    call die
+.lanes:
+    imul rcx, [ncand], REPMAX
+    call mem_alloc
+    mov [cbuf], rax
+.single:
     cmp qword [via], 0
     je .known
     mov rcx, [via]
@@ -549,6 +576,9 @@ generate:
     jne .diff
     mov rax, [samp_topp]
     cmp rax, [hdr+CH_TOPP]
+    jne .diff
+    mov eax, [lockstep]
+    cmp rax, [hdr+CH_LOCK]
     jne .diff
     mov rdx, [docs]
     mov rax, [rdx+DH_NDOCS]
@@ -603,6 +633,8 @@ generate:
     mov [hdr+CH_TEMP], rax
     mov rax, [samp_topp]
     mov [hdr+CH_TOPP], rax
+    mov eax, [lockstep]
+    mov [hdr+CH_LOCK], rax
     mov rdx, [docs]
     mov rax, [rdx+DH_NDOCS]
     mov [hdr+CH_NDOCS], rax
@@ -1042,23 +1074,17 @@ answer:
     call record
     ; the prompt, all but its last token
     call eng_reset
-    xor esi, esi
-.f:
-    cmp dword [stop_flag], 0
-    jne .stop
-    mov rax, [ntoks]
-    dec rax
-    cmp rsi, rax
-    jae .fed
-    mov rax, [toks]
-    movzx ecx, word [rax+rsi*2]
-    xor edx, edx
-    call eng_step
-    inc rsi
-    jmp .f
-.fed:
+    mov rcx, [toks]
+    mov rdx, [ntoks]
+    dec rdx
+    xor r8d, r8d
+    call eng_feed
+    test eax, eax
+    jz .stop
     mov r14, [eng+EN_POS]
     xor r15d, r15d              ; which reply
+    cmp dword [lockstep], 0
+    jne .all
 .r:
     ; each one starts again from the prompt
     mov [eng+EN_POS], r14
@@ -1079,6 +1105,26 @@ answer:
     inc r15
     cmp r15, [ncand]
     jb .r
+    mov eax, 1
+    jmp .out
+.all:
+    mov rax, [toks]
+    mov r8, [ntoks]
+    movzx ecx, word [rax+r8*2-2]
+    call replies
+    test eax, eax
+    jz .out
+.add:
+    lea rax, [ccut]
+    mov ecx, [rax+r15*4]
+    imul rdx, r15, REPMAX
+    add rdx, [cbuf]
+    lea rax, [clen]
+    mov r8, [rax+r15*8]
+    call entry
+    inc r15
+    cmp r15, [ncand]
+    jb .add
     mov eax, 1
     jmp .out
 .stop:
@@ -2073,6 +2119,12 @@ live:
     test eax, eax
     jz .undo
 .round:
+    cmp dword [lockstep], 0
+    je .each
+    call live_all
+    test eax, eax
+    jz .undo
+.each:
     xor r15d, r15d              ; which reply
 .r:
     call set_width
@@ -2081,10 +2133,13 @@ live:
     xor edx, edx
     call rule
     call flush
+    cmp dword [lockstep], 0
+    jne .there
     mov ecx, r15d
     call live_reply
     test eax, eax
     jz .undo
+.there:
     imul rsi, r15, REPMAX
     add rsi, [cbuf]
     mov rdi, [obuf]

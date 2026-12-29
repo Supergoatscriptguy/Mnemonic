@@ -300,8 +300,12 @@ q4_row_fit:
 
 ; rcx = f32 vector, rdx = n (a multiple of 32), r8 = int8 out, r9 = scale per group out.
 ; each group of 32: scale = max |x| / 127, q = round(x / scale). trashes xmm6-7 too
-global qx_vec
+global qx_vec, qx_step
 qx_vec:
+    mov r10d, 32
+    mov r11d, 4
+; the same with gaps: r10 = bytes from one group to the next, r11 = from scale to scale
+qx_step:
     vmovdqu ymm7, [perm]
     vmovaps ymm6, [absmask]
     shr rdx, 5
@@ -327,7 +331,7 @@ qx_vec:
     vmaxss xmm4, xmm4, xmm5     ; max |x| of the group
     vdivss xmm5, xmm4, [c127]
     vmovss [r9], xmm5
-    add r9, 4
+    add r9, r11
     vxorps xmm5, xmm5, xmm5
     vcomiss xmm4, xmm5
     jbe .zero
@@ -349,7 +353,7 @@ qx_vec:
     vpermd ymm0, ymm7, ymm0
     vmovdqu [r8], ymm0
     add rcx, 128
-    add r8, 32
+    add r8, r10
     dec rdx
     jmp .g
 .done:
