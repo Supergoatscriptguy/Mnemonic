@@ -7,6 +7,7 @@ extern GetStdHandle, WriteFile, GetConsoleMode, SetConsoleMode
 extern GetConsoleOutputCP, SetConsoleOutputCP, GetLastError, ExitProcess
 extern AddVectoredExceptionHandler, GetModuleHandleA
 extern ReadConsoleW, WideCharToMultiByte, ReadFile
+extern ReadConsoleInputW, FlushConsoleInputBuffer, WaitForSingleObject
 
 WLINE  equ 16384                ; utf-16 units of a console line (chat's buffer is 16K)
 
@@ -19,6 +20,9 @@ written  resd 1
 global con_intty
 con_intty resd 1                ; stdin is a console
 con_in   resq 1
+global fatal_fn
+fatal_fn resq 1                 ; fn(message, error), for a program that has no console
+crashmsg resb 32
 wline    resw WLINE
 wdrop    resw 256               ; where the rest of a too long line goes
 
@@ -44,7 +48,7 @@ crashed:
     push rbx
     push rsi
     push rdi
-    sub rsp, 32
+    sub rsp, 48
     mov rsi, [rcx]              ; EXCEPTION_RECORD
     mov rdi, [rcx+8]            ; CONTEXT
     mov eax, [rsi]
@@ -61,6 +65,7 @@ crashed:
     mov edx, [rax+rdx+0x50]     ; SizeOfImage
     cmp rbx, rdx
     jae .pass
+    mov [rsp+32], rbx
     call con_restore
     say 13, 10, "crash: code 0x"
     mov ecx, [rsi]
@@ -95,17 +100,31 @@ crashed:
     say 13, 10
     cmp esi, 0xf8
     jb .reg
+    cmp qword [fatal_fn], 0
+    je .quit
+    lea rcx, [crashmsg]
+    lea rdx, [s_crash]
+    call fmt_str
+    mov rcx, rax
+    mov rdx, [rsp+32]
+    mov r8d, 8
+    call fmt_hex
+    lea rcx, [crashmsg]
+    xor edx, edx
+    call [fatal_fn]
+.quit:
     mov ecx, 3
     call ExitProcess
 .pass:
     xor eax, eax                ; EXCEPTION_CONTINUE_SEARCH
-    add rsp, 32
+    add rsp, 48
     pop rdi
     pop rsi
     pop rbx
     ret
 
 section .rdata
+s_crash  db "crash at exe+0x", 0
 regnames db " rax ", " rcx ", " rdx ", " rbx ", " rsp ", " rbp ", " rsi ", " rdi "
          db "  r8 ", "  r9 ", " r10 ", " r11 ", " r12 ", " r13 ", " r14 ", " r15 "
 section .text
@@ -213,16 +232,7 @@ con_readline:
     sub rsp, 72
     mov rsi, rcx
     mov r12, rdx
-    cmp qword [con_in], 0
-    jne .have
-    mov ecx, -10                ; STD_INPUT_HANDLE
-    call GetStdHandle
-    mov [con_in], rax
-    mov rcx, rax
-    lea rdx, [rsp+64]
-    call GetConsoleMode
-    mov [con_intty], eax
-.have:
+    call con_stdin
     cmp dword [con_intty], 0
     je .bytes
     mov rcx, [con_in]
@@ -358,6 +368,80 @@ con_readline:
     pop rbx
     ret
 
+; opens stdin the first time, and notes whether it's a console
+con_stdin:
+    sub rsp, 40
+    cmp qword [con_in], 0
+    jne .done
+    mov ecx, -10                ; STD_INPUT_HANDLE
+    call GetStdHandle
+    mov [con_in], rax
+    mov rcx, rax
+    lea rdx, [rsp+32]
+    call GetConsoleMode
+    mov [con_intty], eax
+.done:
+    add rsp, 40
+    ret
+
+; one key press, no enter needed. rax = the character, or -1 at the end of input.
+; on a console only keys pressed from now on count, so a held or doubled key
+; can't answer the next question too. piped input skips spaces and newlines.
+; also -1 once ctrl+c is pressed, if the program catches that
+global con_key
+con_key:
+    sub rsp, 72
+    call con_stdin
+    cmp dword [con_intty], 0
+    je .pipe
+    mov rcx, [con_in]
+    call FlushConsoleInputBuffer
+.ev:
+    cmp dword [stop_flag], 0    ; ctrl+c doesn't wake a console read, so poll
+    jne .eof
+    mov rcx, [con_in]
+    mov edx, 100
+    call WaitForSingleObject
+    cmp eax, 0x102              ; WAIT_TIMEOUT
+    je .ev
+    mov rcx, [con_in]
+    lea rdx, [rsp+40]           ; INPUT_RECORD, 20 bytes
+    mov r8d, 1
+    lea r9, [rsp+64]
+    call ReadConsoleInputW
+    test eax, eax
+    jz .eof
+    cmp word [rsp+40], 1        ; KEY_EVENT
+    jne .ev
+    cmp dword [rsp+44], 0       ; going down
+    je .ev
+    movzx eax, word [rsp+54]
+    test eax, eax               ; shift, arrows and the like
+    jz .ev
+    jmp .done
+.pipe:
+    mov rcx, [con_in]
+    lea rdx, [rsp+40]
+    mov r8d, 1
+    lea r9, [rsp+64]
+    mov qword [rsp+32], 0
+    call ReadFile
+    test eax, eax
+    jz .eof
+    cmp dword [rsp+64], 0
+    je .eof
+    movzx eax, byte [rsp+40]
+    cmp eax, ' '
+    jbe .pipe
+    cmp eax, 0x80               ; a byte order mark
+    jae .pipe
+    jmp .done
+.eof:
+    mov rax, -1
+.done:
+    add rsp, 72
+    ret
+
 ; rcx = message. prints it with GetLastError and exits. never returns, so it can
 ; realign the stack and not care how it was reached
 global fatal
@@ -367,6 +451,12 @@ fatal:
     mov [rsp+32], rcx
     call GetLastError
     mov [rsp+40], rax
+    cmp qword [fatal_fn], 0
+    je .print
+    mov rcx, [rsp+32]
+    mov edx, eax
+    call [fatal_fn]
+.print:
     say 13, 10, "error: "
     mov rcx, [rsp+32]
     call print_z

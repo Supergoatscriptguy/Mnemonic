@@ -3,7 +3,8 @@
 ; conversations are separated by blank lines. "user:", "assistant:" or "system:"
 ; at the start of a line begins a message, any other line continues the last
 ; one (joined with a newline). lines starting with # are comments, a line of just
-; "." is an empty line in a message
+; "." is an empty line in a message. a line that starts with \: is taken as
+; it is, minus those two, for text that looks like any of the above
 default rel
 bits 64
 %include "lib.inc"
@@ -116,6 +117,14 @@ parse:
     mov rsi, rbx
     jmp .carry
 .role:
+    lea rax, [rsi+2]
+    cmp rax, rbx
+    ja .new
+    cmp word [rsi], '\:'
+    jne .new
+    add rsi, 2
+    jmp .carry
+.new:
     ; a new message?
     mov r8d, ROLE_USER
     lea rcx, [k_user]
