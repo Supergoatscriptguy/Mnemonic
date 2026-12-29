@@ -8,7 +8,7 @@ for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok
     call .\build.bat test\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 rem the tools too, so nothing rots unnoticed
-for %%t in (pqinfo pqcat extract docsinfo download chatdocs) do (
+for %%t in (pqinfo pqcat extract docsinfo download chatdocs distill) do (
     call .\build.bat data\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 for %%t in (bpetrain tokenize tokshow cleanval longdoc mixtok) do (
@@ -22,7 +22,7 @@ call .\build.bat train\chatpack >nul || (echo build failed: chatpack& set BAD=1)
 call .\build.bat train\profile >nul || (echo build failed: profile& set BAD=1)
 call .\build.bat train\bench >nul || (echo build failed: bench& set BAD=1)
 call .\build.bat test\resume >nul || (echo build failed: resume& set BAD=1)
-for %%t in (quantize chat gguf) do (
+for %%t in (quantize chat gguf pick pickgui) do (
     call .\build.bat chat\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 call .\build.bat site\engine >nul || (echo build failed: engine.wasm& set BAD=1)

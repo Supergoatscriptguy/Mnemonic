@@ -33,10 +33,13 @@ for %%f in (lib\*.asm) do (
 rem anything else it needs is listed in the source:
 rem   ; uses: data\parquet data\zstd      (modules)
 rem   ; libs: winhttp.lib                 (extra import libs)
+rem   ; subsystem: windows                (no console window, the default is console)
 set USES=
 set LIBS=
+set SUBSYS=console
 for /f "eol=# tokens=1,* delims=:" %%a in ('findstr /b /c:"; uses:" "%SRC%"') do set USES=%%b
 for /f "eol=# tokens=1,* delims=:" %%a in ('findstr /b /c:"; libs:" "%SRC%"') do set LIBS=%%b
+for /f "eol=# tokens=2 delims=:" %%a in ('findstr /b /c:"; subsystem:" "%SRC%"') do for %%s in (%%a) do set SUBSYS=%%s
 rem module objects are named after their whole path, test\tok and tokenizer\tok can't collide
 for %%m in (%USES%) do (
     set MOD=%%m
@@ -46,7 +49,7 @@ for %%m in (%USES%) do (
 )
 
 %ASM% -o build\%NAME%.obj "%SRC%" || goto fail
-"%LINKER%" /nologo /subsystem:console /entry:start /nodefaultlib /debug /incremental:no /map ^
+"%LINKER%" /nologo /subsystem:%SUBSYS% /entry:start /nodefaultlib /debug /incremental:no /map ^
     /out:bin\%NAME%.exe build\%NAME%.obj %OBJS% kernel32.lib %LIBS% /libpath:"%SDKLIB%" || goto fail
 
 echo built bin\%NAME%.exe
