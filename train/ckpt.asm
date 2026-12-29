@@ -39,7 +39,8 @@ staging:
 .have:
     ret
 
-; rcx = header (CK_SIZE bytes), rdx = path, r8 = temp path
+; rcx = header (CK_SIZE bytes), rdx = path, r8 = temp path. eax = 1. or 0, with
+; nothing written under path, if something in there is nan or inf
 global ck_save
 ck_save:
     push rbx
@@ -85,6 +86,8 @@ ck_save:
     call file_replace
     test eax, eax
     jz .bad
+    mov eax, 1
+.out:
     add rsp, 32
     pop r13
     pop r12
@@ -99,15 +102,7 @@ ck_save:
     mov r8, [mdl+MD_NP]
     shl r8, 2
     call gpu_down
-    mov rcx, rbx
-    mov rdx, rdi
-    mov r8, [mdl+MD_NP]
-    shl r8, 2
-    call file_write
-    add rsp, 40
-    test eax, eax
-    jz .bad
-    ret
+    jmp .put
 .mom:                           ; a moment: bf16 ones get widened, back to front
     cmp dword [mdl_adam16], 0
     je .arr
@@ -126,15 +121,7 @@ ck_save:
     mov [rdi+rcx*4], eax
     jmp .w
 .wd:
-    mov rcx, rbx
-    mov rdx, rdi
-    mov r8, [mdl+MD_NP]
-    shl r8, 2
-    call file_write
-    add rsp, 40
-    test eax, eax
-    jz .bad
-    ret
+    jmp .put
 .vmuon:                         ; muon's v (E then the norms) spread out to all the
     sub rsp, 40                 ; params, zeros for the matrices it doesn't have
     mov rcx, rdi
@@ -176,6 +163,13 @@ ck_save:
     xor eax, eax
     rep stosd
     mov rdi, r10
+    jmp .put
+.put:                           ; NP floats from staging to the file, if they're all finite
+    mov rcx, rdi
+    mov rdx, [mdl+MD_NP]
+    call finite
+    test eax, eax
+    jz .nan
     mov rcx, rbx
     mov rdx, rdi
     mov r8, [mdl+MD_NP]
@@ -185,6 +179,14 @@ ck_save:
     test eax, eax
     jz .bad
     ret
+.nan:                           ; from inside one of the helpers: drop its frame too
+    add rsp, 48
+    mov rcx, rbx
+    call file_close
+    mov rcx, r13
+    call file_delete
+    xor eax, eax
+    jmp .out
 .vget:                          ; rax = compact index -> eax = that v as f32 bits
     cmp dword [mdl_adam16], 0
     je .vg32
@@ -197,6 +199,41 @@ ck_save:
 .bad:
     lea rcx, [e_write]
     call fatal
+
+; rcx = floats, rdx = how many. eax = 0 if one of them is nan or inf
+finite:
+    mov eax, 0x7f800000         ; all exponent bits set
+    vmovd xmm1, eax
+    vpbroadcastd ymm1, xmm1
+    xor r8d, r8d
+    mov r9, rdx
+    and r9, -8
+.v:
+    cmp r8, r9
+    jae .tail
+    vpand ymm0, ymm1, [rcx+r8*4]
+    vpcmpeqd ymm0, ymm0, ymm1
+    vptest ymm0, ymm0
+    jnz .no
+    add r8, 8
+    jmp .v
+.tail:
+    cmp r8, rdx
+    jae .yes
+    mov eax, [rcx+r8*4]
+    and eax, 0x7f800000
+    cmp eax, 0x7f800000
+    je .no
+    inc r8
+    jmp .tail
+.yes:
+    vzeroupper
+    mov eax, 1
+    ret
+.no:
+    vzeroupper
+    xor eax, eax
+    ret
 
 ; rcx = path, rdx = header buffer (CK_SIZE). checks the shape, loads everything
 global ck_load

@@ -1,6 +1,9 @@
 ; train: the training loop.
 ;   bin\train dev               settings from train\dev.cfg
 ;   bin\train dev lr=1e-3       key=value args override the file
+; exit codes: 0 done, 1 refused to start (or a fatal error), 2 stopped and saved,
+; 3 crash, 4 a cuda call failed, 5 run again (long_ctx), 6 the loss, gradient or
+; weights stopped being numbers (nothing saved)
 ; carries on from the newest checkpoint in checkpoints\<run>\ if there is one.
 ; ctrl+c finishes the step, saves and exits (code 2), a second one exits right away.
 ;
@@ -65,6 +68,23 @@ k_vrows   db "val_rows", 0
 e_vrows   db "val_rows has to fill whole micro-batches", 0
 k_lctx    db "long_ctx", 0
 k_ltok    db "long_tokens", 0
+; every setting bin\train reads (here, train\sched.asm and model_config). anything
+; else is refused
+k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup", 0, "wd", 0
+          db "beta1", 0, "beta2", 0, "eps", 0, "clip", 0, "seed", 0, "val_every", 0
+          db "val_batches", 0, "log_every", 0, "save_every", 0, "save_minutes", 0, "keep", 0
+          db "stop_at", 0, "data", 0, "val", 0, "run", 0, "tok", 0, "prompt", 0, "sample_len", 0
+          db "temp", 0, "top_k", 0, "gen", 0, "gen_count", 0, "init", 0, "eval", 0, "val_ctx", 0
+          db "newctx", 0, "reschedule", 0, "hours", 0, "until", 0, "vram_check", 0, "val_rows", 0
+          db "long_ctx", 0, "long_tokens", 0, "sched", 0, "warmdown", 0
+          db "n_layer", 0, "d_model", 0, "n_head", 0, "n_kv_head", 0, "ffn", 0, "vocab", 0, "ctx", 0
+          db "micro", 0, "rope_base", 0, "streams", 0, "fp8", 0, "adam16", 0, "recompute", 0
+          db "muon", 0, "muon_beta", 0, "muon_scale", 0, "muon_lr", 0, "muon_nesterov", 0
+          db "muon_steps", 0, 0
+e_unknown db "error: unknown setting (in the .cfg or on the command line): ", 0
+e_bare    db "error: one preset name, everything else is key=value. not: ", 0
+s_nan     db "  stopped: the loss or the gradient norm isn't a number at step ", 0
+s_badw    db "  stopped: the weights or adam's state aren't numbers at step ", 0
 e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs", 0
 e_vctx    db "val_ctx has to be a multiple of 64, no more than ctx, and divide micro x ctx", 0
 e_sched   db "this run was planned for a different number of steps (did tokens or batch change?). reschedule=1 goes on anyway", 0
@@ -299,6 +319,7 @@ preset:
     sub rsp, 40
     lea rsi, [s_dev]
     mov ebx, 1
+    xor r8d, r8d                ; seen a name
 .a:
     cmp rbx, [argc]
     jae .have
@@ -315,10 +336,16 @@ preset:
     jmp .eq
 .name:
     mov rsi, rcx
-    jmp .have
+    test r8d, r8d
+    jnz .two
+    mov r8d, 1
 .next:
     inc ebx
     jmp .a
+.two:
+    lea rcx, [e_bare]
+    mov rdx, rsi
+    call cfg_refuse
 .have:
     mov [run], rsi              ; run name defaults to the preset
     lea rcx, [cfgpath]
@@ -339,6 +366,14 @@ preset:
     call fatal
 .loaded:
     call cfg_args
+    lea rcx, [k_known]          ; before anything goes near the gpu
+    call cfg_unknown
+    test rax, rax
+    jz .known
+    lea rcx, [e_unknown]
+    mov rdx, rax
+    call cfg_refuse
+.known:
     add rsp, 40
     pop rsi
     pop rbx
@@ -1338,6 +1373,17 @@ report:
     cvtss2sd xmm0, [rsi+rcx*4]
     sqrtsd xmm0, xmm0
     movsd [stats+PS_GNORM], xmm0
+    ; nan or inf: the weights are going or gone. stop before a save can push the
+    ; good checkpoints out
+    mov rcx, 0x7ff0000000000000
+    mov rax, [stats+PS_LOSS]
+    and rax, rcx
+    cmp rax, rcx
+    je .bad
+    mov rax, [stats+PS_GNORM]
+    and rax, rcx
+    cmp rax, rcx
+    je .bad
     mov rcx, r12
     call lrat
     movsd [stats+PS_LR], xmm0
@@ -1389,6 +1435,37 @@ report:
     pop rsi
     pop rbx
     ret
+.bad:
+    lea rcx, [s_nan]
+    lea rdx, [r12+1]
+    call diverged
+
+; rcx = what happened, rdx = the step. into the log and out with exit code 6
+diverged:
+    and rsp, -16
+    sub rsp, 32
+    mov rbx, rdx
+    lea rdi, [msg+2048]
+    mov rsi, rcx
+.s:
+    movsb
+    cmp byte [rsi], 0
+    jne .s
+    mov rcx, rdi
+    mov rdx, rbx
+    call fmt_dec
+    mov rdi, rax
+    emit ". nothing saved, the checkpoints on disk are as they were", 13, 10
+    lea rcx, [msg+2048]
+    mov rdx, rdi
+    call note
+    lea rcx, [stats]
+    call prog_end
+    mov rcx, [logh]
+    call file_close
+    call con_restore
+    mov ecx, 6
+    call ExitProcess
 
 ; rcx = text, rdx = end. a copy without the color codes (ESC [ ... letter) goes to
 ; msg+8192, rax = its end
@@ -1962,6 +2039,12 @@ save:
     lea rdx, [msg]
     lea r8, [cktmp]
     call ck_save
+    test eax, eax
+    jnz .written
+    lea rcx, [s_badw]
+    mov rdx, [step]
+    call diverged
+.written:
     mov rdx, [keep]
     test rdx, rdx               ; keep=0 keeps them all (prune would take the new one too)
     jz .kept

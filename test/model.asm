@@ -3,7 +3,10 @@
 ;    has to give exactly the same bits as the plain one: same values, same
 ;    fragments, same order of adds
 ;  - flash attention forward and backward against the naive attention kernels
-;  - a whole small model, fast path against naive path, and the fast path twice
+;  - a whole small model, fast path against naive path, and the fast path twice,
+;    tensor by tensor. gradient accumulation, and fp8 with only E's bf16 copy
+; bin\model long runs attention at T 2048 (24/8 heads) and a small model at
+; T 4096 with recompute instead. needs ~1.5 GB, so it isn't part of test.bat
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -72,9 +75,67 @@ start:
     mov edx, 5
     call rng_seed
     call t_gemm
+    cmp qword [argc], 2
+    jb .short
+    mov rax, [argv+8]
+    cmp dword [rax], 'long'
+    jne .short
+    mov ecx, 1
+    mov edx, 2048
+    mov r8d, 24
+    mov r9d, 8
+    call ashape
+    call t_attn
+    call t_long
+    jmp t_done
+.short:
+    mov ecx, 2
+    mov edx, 256
+    mov r8d, 6
+    mov r9d, 2
+    call ashape
     call t_attn
     call t_whole
+    call t_efp8
     jmp t_done
+
+; ecx = B, edx = T, r8d = query heads, r9d = kv heads, for t_attn
+ashape:
+    mov [xb], rcx
+    mov [xt], rdx
+    mov [xh], r8
+    mov [xkv], r9
+    mov rax, rcx
+    imul rax, rdx
+    mov [xm], rax
+    mov rax, r8
+    shl rax, 6
+    mov [xqd], rax
+    mov r10, r9
+    shl r10, 6
+    mov [xkd], r10
+    lea rax, [rax+r10*2]
+    mov [xqkv], rax
+    imul rax, [xm]
+    mov [n_qkv], rax            ; M x QKV values
+    mov rax, [xm]
+    imul rax, [xqd]
+    mov [n_qd], rax
+    mov rax, [xm]
+    imul rax, [xkd]
+    mov [n_kd], rax
+    mov rax, [xm]
+    imul rax, r8
+    mov [n_mh], rax
+    mov rax, rcx
+    imul rax, r8
+    imul rax, rdx
+    mov [n_row], rax            ; B H T score rows
+    imul rax, rdx
+    mov [n_s], rax              ; B H T T
+    shr rdx, 6
+    mov [n_gy], rdx
+    ret
 
 ; rcx = kernel, rdx = a, r8 = b, r9 = c, then on the stack r, flags. GM x GN x GK
 mm:
@@ -512,14 +573,23 @@ m_split db "gemm_tc split k in 4 (dW layout) + splitsum with R matches mm_ref", 
 kn_split db "splitsum", 0
 
 ; ---- flash attention against the naive kernels, same bf16 q, k, v and dy
-XB  equ 2
-XT  equ 256
-XH  equ 6
-XKV equ 2
-XQD equ XH * 64
-XKD equ XKV * 64
-XQKV equ XQD + 2 * XKD
-XM  equ XB * XT
+section .bss
+alignb 8
+xb      resq 1                  ; see ashape
+xt      resq 1
+xh      resq 1
+xkv     resq 1
+xm      resq 1
+xqd     resq 1
+xkd     resq 1
+xqkv    resq 1
+n_qkv   resq 1
+n_qd    resq 1
+n_kd    resq 1
+n_mh    resq 1
+n_row   resq 1
+n_s     resq 1
+n_gy    resq 1
 
 section .rdata
 kn_dot  db "att_dot", 0
@@ -602,10 +672,10 @@ agrid:
 
 ; B, T, H, KVH, hd, bf for the naive kernels, slots 3-8
 nargs:
-    ka 3, XB
-    ka 4, XT
-    ka 5, XH
-    ka 6, XKV
+    ka 3, [xb]
+    ka 4, [xt]
+    ka 5, [xh]
+    ka 6, [xkv]
     ka 7, 64
     ka 8, 1
     ret
@@ -673,11 +743,13 @@ secerr:
     mov r13d, r9d
     mov rcx, [hx]
     mov rdx, rsi
-    mov r8d, XM * XQKV * 2
+    mov r8, [n_qkv]
+    add r8, r8
     call gpu_down
     mov rcx, [hy]
     mov rdx, rdi
-    mov r8d, XM * XQKV * 2
+    mov r8, [n_qkv]
+    add r8, r8
     call gpu_down
     mov r8, [hx]
     mov r9, [hy]
@@ -690,7 +762,7 @@ secerr:
     xor ecx, ecx
 .c:
     mov eax, ebx
-    imul eax, XQKV
+    imul eax, [xqkv]
     add eax, r12d
     add eax, ecx
     movzx r10d, word [r8+rax*2]
@@ -708,7 +780,7 @@ secerr:
     cmp ecx, r13d
     jb .c
     inc ebx
-    cmp ebx, XM
+    cmp ebx, [xm]
     jb .r
     vcvtss2sd xmm2, xmm2, xmm2
     vcvtss2sd xmm3, xmm3, xmm3
@@ -732,9 +804,11 @@ secerr:
     call t_okf
 %endmacro
 
-; ecx = threads, launched in blocks of 256
+; threads (a qword in memory), launched in blocks of 256
 %macro run1d 1
-    mov ecx, (%1 + 255) / 256
+    mov rcx, %1
+    add rcx, 255
+    shr rcx, 8
     mov edx, 1
     mov r8d, 1
     mov r9d, 256
@@ -745,7 +819,19 @@ t_attn:
     push rbx
     push rsi
     sub rsp, 56
-    say "attention, B 2 x T 256, 6 query heads over 2 kv heads", 13, 10
+    say "attention, B "
+    mov rcx, [xb]
+    call print_dec
+    say " x T "
+    mov rcx, [xt]
+    call print_dec
+    say ", "
+    mov rcx, [xh]
+    call print_dec
+    say " query heads over "
+    mov rcx, [xkv]
+    call print_dec
+    say " kv heads", 13, 10
     lea rcx, [ptx_attn]
     lea rdx, [ptx_attn_end]
     sub rdx, rcx
@@ -761,32 +847,35 @@ t_attn:
     getk kn_fdq, f_fdq
     getk kn_fdkv, f_fdkv
 
-    mov ecx, XM * XQKV * 4
+    mov rcx, [n_qkv]
+    shl rcx, 2
     call mem_alloc
     mov [hx], rax
-    mov ecx, XM * XQKV * 4
+    mov rcx, [n_qkv]
+    shl rcx, 2
     call mem_alloc
     mov [hy], rax
-%macro dal 2
-    mov ecx, %2
+%macro dal 3
+    mov rcx, %2
+    imul rcx, %3
     call gpu_alloc
     mov [%1], rax
 %endmacro
-    dal aqkv, XM * XQKV * 2
-    dal ady, XM * XQD * 2
-    dal ay1, XM * XQD * 2
-    dal ay2, XM * XQD * 2
-    dal alse1, XM * XH * 4
-    dal alse2, XM * XH * 4
-    dal as1, XB * XH * XT * XT * 4
-    dal as2, XB * XH * XT * XT * 4
-    dal adq1, XM * XQKV * 2
-    dal adq2, XM * XQKV * 2
-    dal aD, XM * XH * 4
+    dal aqkv, [n_qkv], 2
+    dal ady, [n_qd], 2
+    dal ay1, [n_qd], 2
+    dal ay2, [n_qd], 2
+    dal alse1, [n_mh], 4
+    dal alse2, [n_mh], 4
+    dal as1, [n_s], 4
+    dal as2, [n_s], 4
+    dal adq1, [n_qkv], 2
+    dal adq2, [n_qkv], 2
+    dal aD, [n_mh], 4
 
     ; q, k, v in [-2, 2): random bf16 in [-1, 1) with the exponent bumped by one
     mov rcx, [hx]
-    mov edx, XM * XQKV
+    mov rdx, [n_qkv]
     call rand_bf16
     mov rsi, [hx]
     xor ecx, ecx
@@ -796,18 +885,20 @@ t_attn:
     add word [rsi+rcx*2], 0x0080
 .zero:
     inc ecx
-    cmp ecx, XM * XQKV
+    cmp rcx, [n_qkv]
     jb .dbl
     mov rcx, [aqkv]
     mov rdx, [hx]
-    mov r8d, XM * XQKV * 2
+    mov r8, [n_qkv]
+    add r8, r8
     call gpu_up
     mov rcx, [hx]
-    mov edx, XM * XQD
+    mov rdx, [n_qd]
     call rand_bf16
     mov rcx, [ady]
     mov rdx, [hx]
-    mov r8d, XM * XQD * 2
+    mov r8, [n_qd]
+    add r8, r8
     call gpu_up
 
     ; naive forward
@@ -818,14 +909,14 @@ t_attn:
     call nargs
     kf 9, c_ascale
     ka 10, 0
-    run1d XB * XH * XT * XT
+    run1d [n_s]
     kfn f_sm
     ka 0, [as1]
     ka 1, [alse1]
-    ka 2, XB * XH * XT
-    ka 3, XT
+    ka 2, [n_row]
+    ka 3, [xt]
     ka 4, 0
-    run1d XB * XH * XT
+    run1d [n_row]
     kfn f_mix
     ka 0, [as1]
     ka 1, [aqkv]
@@ -833,37 +924,39 @@ t_attn:
     call nargs
     kf 9, c_one32
     ka 10, 0
-    run1d XM * XQD
+    run1d [n_qd]
     ; flash forward
     kfn f_ffwd
     ka 0, [aqkv]
     ka 1, [ay2]
     ka 2, [alse2]
-    ka 3, XT
-    ka 4, XH
-    ka 5, XKV
+    ka 3, [xt]
+    ka 4, [xh]
+    ka 5, [xkv]
     kf 6, c_ascale
-    mov ecx, XH
-    mov edx, XT / 64
-    mov r8d, XB
+    mov ecx, [xh]
+    mov edx, [n_gy]
+    mov r8d, [xb]
     mov r9d, 128
     call agrid
 
     mov rcx, [ay2]
     mov rdx, [ay1]
-    mov r8d, XM * XQD
+    mov r8, [n_qd]
     call bferr
     lea rdx, [m_ay]
     aok c_atol
     mov rcx, [hc]
     mov rdx, [alse2]
-    mov r8d, XM * XH * 4
+    mov r8, [n_mh]
+    shl r8, 2
     call gpu_down
     mov rcx, [hd]
     mov rdx, [alse1]
-    mov r8d, XM * XH * 4
+    mov r8, [n_mh]
+    shl r8, 2
     call gpu_down
-    mov ecx, XM * XH
+    mov rcx, [n_mh]
     call relerr
     lea rdx, [m_alse]
     aok c_ltol
@@ -876,14 +969,14 @@ t_attn:
     call nargs
     kf 9, c_ascale
     ka 10, 0
-    run1d XB * XH * XT * XT
+    run1d [n_s]
     kfn f_sm
     ka 0, [as1]
     ka 1, [alse1]
-    ka 2, XB * XH * XT
-    ka 3, XT
+    ka 2, [n_row]
+    ka 3, [xt]
     ka 4, 1
-    run1d XB * XH * XT
+    run1d [n_row]
     kfn f_dot
     ka 0, [ady]
     ka 1, [aqkv]
@@ -891,13 +984,13 @@ t_attn:
     call nargs
     kf 9, c_one32
     ka 10, 1
-    run1d XB * XH * XT * XT
+    run1d [n_s]
     kfn f_ds
     ka 0, [as1]
     ka 1, [as2]
-    ka 2, XB * XH * XT
-    ka 3, XT
-    run1d XB * XH * XT
+    ka 2, [n_row]
+    ka 3, [xt]
+    run1d [n_row]
     kfn f_mix
     ka 0, [as2]
     ka 1, [aqkv]
@@ -905,71 +998,72 @@ t_attn:
     call nargs
     kf 9, c_ascale
     ka 10, 1
-    run1d XM * XQD
+    run1d [n_qd]
     kfn f_dkv
     ka 0, [as1]
     ka 1, [as2]
     ka 2, [aqkv]
     ka 3, [ady]
     ka 4, [adq1]
-    ka 5, XB
-    ka 6, XT
-    ka 7, XH
-    ka 8, XKV
+    ka 5, [xb]
+    ka 6, [xt]
+    ka 7, [xh]
+    ka 8, [xkv]
     ka 9, 64
     ka 10, 1
     kf 11, c_ascale
-    run1d XM * XKD
+    run1d [n_kd]
 
     ; flash backward
     kfn f_d
     ka 0, [ady]
     ka 1, [ay2]
     ka 2, [aD]
-    ka 3, XM
-    ka 4, XT
-    ka 5, XH
-    run1d XM * XH
+    ka 3, [xm]
+    ka 4, [xt]
+    ka 5, [xh]
+    run1d [n_mh]
     kfn f_fdq
     ka 0, [aqkv]
     ka 1, [ady]
     ka 2, [alse2]
     ka 3, [aD]
     ka 4, [adq2]
-    ka 5, XT
-    ka 6, XH
-    ka 7, XKV
+    ka 5, [xt]
+    ka 6, [xh]
+    ka 7, [xkv]
     kf 8, c_ascale
-    mov ecx, XH
-    mov edx, XT / 64
-    mov r8d, XB
+    mov ecx, [xh]
+    mov edx, [n_gy]
+    mov r8d, [xb]
     mov r9d, 128
     call agrid
     kfn f_fdkv
-    mov ecx, XKV
-    mov edx, XT / 64
-    mov r8d, XB
+    mov ecx, [xkv]
+    mov edx, [n_gy]
+    mov r8d, [xb]
     mov r9d, 128
     call agrid
 
     mov rcx, [adq2]
     mov rdx, [adq1]
     xor r8d, r8d
-    mov r9d, XQD
+    mov r9d, [xqd]
     call secerr
     lea rdx, [m_adq]
     aok c_atol
     mov rcx, [adq2]
     mov rdx, [adq1]
-    mov r8d, XQD
-    mov r9d, XKD
+    mov r8d, [xqd]
+    mov r9d, [xkd]
     call secerr
     lea rdx, [m_adk]
     aok c_atol
     mov rcx, [adq2]
     mov rdx, [adq1]
-    mov r8d, XQD + XKD
-    mov r9d, XKD
+    mov r8d, [xqd]
+    add r8d, [xkd]
+    mov r9d, [xkd]
     call secerr
     lea rdx, [m_adv]
     aok c_atol
@@ -993,12 +1087,9 @@ WM equ WB * WT
 
 section .rdata
 align 8
-c_wgtol dq 2e-2
-c_wg8   dq 0.15
 c_wg8lo dq 1e-3                 ; it's ~0.05
 c_wg32  dq 0.02                 ; bf16 rounding gives ~0.004
-m_wg    db "fast gradients vs naive, |g_fast - g_naive| / |g_naive|", 0
-m_wg8   db "fp8 gradients vs bf16, |g_fp8 - g_bf16| / |g_bf16|, between 1e-3 and 0.15", 0
+m_wg8   db "the fp8 matmuls ran: |g_fp8 - g_bf16| / |g_bf16| over everything is above 1e-3", 0
 m_wg32  db "bf16 activations vs f32 (naive both), |g_bf16 - g_f32| / |g_f32|", 0
 
 section .bss
@@ -1009,6 +1100,11 @@ wsort   resq 1
 wg1     resq 1
 wg2     resq 1
 wloss   resq 1
+wmb2    resb MB_SIZE
+wg3     resq 1
+wg4     resq 1
+wg5     resq 1
+wm      resq 1
 
 section .text
 
@@ -1030,8 +1126,7 @@ wrun:
     shl r8, 2
     call gpu_down
     call model_loss
-    mov eax, WM
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, qword [wm]
     divsd xmm0, xmm1
     add rsp, 32
     pop rbx
@@ -1063,50 +1158,11 @@ t_whole:
     call model_init
     mov dword [mdl_fp8], 0
 
-    mov ecx, 65536
-    call mem_alloc
-    mov [wtok], rax
-    mov ecx, 65536
-    call mem_alloc
-    mov [wsort], rax
-    xor ebx, ebx
-.tok:
-    lea rcx, [rng]
-    call rng_next
-    and eax, 511
-    mov rdx, [wtok]
-    mov [rdx+rbx*2], ax
-    inc ebx
-    cmp ebx, WB * (WT + 1)
-    jb .tok
-    mov rcx, [wtok]
-    mov edx, WB
-    mov r8d, WT
-    mov r9, [wsort]
-    call model_sort
-    mov [wmb+MB_NU], rax
-    mov ecx, 65536
-    call gpu_alloc
-    mov [wmb+MB_TOK], rax
-    mov rcx, rax
-    mov rdx, [wtok]
-    mov r8d, 65536
-    call gpu_up
-    mov ecx, 65536
-    call gpu_alloc
-    mov [wmb+MB_POS], rax
-    lea rcx, [rax+WM*4]
-    mov [wmb+MB_UTOK], rcx
-    lea rcx, [rax+WM*8]
-    mov [wmb+MB_UST], rcx
-    mov rcx, rax
-    mov rdx, [wsort]
-    mov r8d, 65536
-    call gpu_up
-    mov qword [wmb+MB_B], WB
-    mov qword [wmb+MB_T], WT
-    mov eax, __?float32?__(0.00390625)      ; 1/256
-    mov [wmb+MB_SCALE], eax
+    lea rcx, [wmb]
+    call wbatch
+    lea rcx, [wmb2]
+    call wbatch
+    call tensors
 
     mov rcx, [mdl+MD_NP]
     shl rcx, 2
@@ -1116,6 +1172,18 @@ t_whole:
     shl rcx, 2
     call mem_alloc
     mov [wg2], rax
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [wg3], rax
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [wg4], rax
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [wg5], rax
 
     mov dword [mdl_fast], 0
     mov rcx, [wg1]
@@ -1138,33 +1206,14 @@ t_whole:
     subsd xmm0, [wloss]
     close_to 0.0, 2e-3, "fast loss = naive loss (abs diff)"
 
-    ; |g_fast - g_naive| / |g_naive| over every parameter
-    mov rsi, [wg1]
-    mov rdi, [wg2]
-    xorpd xmm2, xmm2
-    xorpd xmm3, xmm3
-    xor ecx, ecx
-.g:
-    cvtss2sd xmm0, [rsi+rcx*4]
-    cvtss2sd xmm1, [rdi+rcx*4]
-    subsd xmm1, xmm0
-    mulsd xmm1, xmm1
-    addsd xmm2, xmm1
-    mulsd xmm0, xmm0
-    addsd xmm3, xmm0
-    inc rcx
-    cmp rcx, [mdl+MD_NP]
-    jb .g
-    divsd xmm2, xmm3
-    sqrtsd xmm0, xmm2
-    movsd [rsp+40], xmm0
-    movsd xmm1, [c_wgtol]
-    comisd xmm1, xmm0
-    seta cl
-    movzx ecx, cl
-    lea rdx, [m_wg]
-    movsd xmm2, [rsp+40]
-    call t_okf
+    ; tensor by tensor. one number over everything is mostly the embedding and the
+    ; big matrices: a norm's gradient can be all zeros and hardly move it
+    mov dword [tc_each], 1
+    mov rcx, [wg1]
+    mov rdx, [wg2]
+    lea r8, [lim_fast]
+    lea r9, [s_fast]
+    call tcmp
 
     ; and the fast path again: not a bit different
     mov rcx, [wg1]
@@ -1195,6 +1244,9 @@ t_whole:
 .twodone:
     check e, "two streams, 3 runs: the same gradients, bit for bit"
     mov dword [mdl_streams], 1
+
+    lea rcx, [s_acc]
+    call accum
 
     ; mxfp8: the layers' matmuls in fp8. close to bf16 (wg2 still has its gradients)
     ; but not equal, and still the same bits every time, on either stream setup
@@ -1229,16 +1281,18 @@ t_whole:
     divsd xmm2, xmm3
     sqrtsd xmm0, xmm2
     movsd [rsp+40], xmm0
-    movsd xmm1, [c_wg8]
-    comisd xmm1, xmm0
+    comisd xmm0, [c_wg8lo]       ; not equal: then the fp8 matmuls never ran
     seta cl
-    comisd xmm0, [c_wg8lo]       ; and not equal: then the fp8 matmuls never ran
-    seta dl
-    and cl, dl
     movzx ecx, cl
     lea rdx, [m_wg8]
     movsd xmm2, [rsp+40]
     call t_okf
+    mov dword [tc_each], 1
+    mov rcx, [wg2]
+    mov rdx, [wg1]
+    lea r8, [lim_fp8]
+    lea r9, [s_fp8]
+    call tcmp
     mov rcx, [wg2]
     call wrun
     mov rsi, [wg1]
@@ -1262,6 +1316,24 @@ t_whole:
     jnz .two8
 .two8done:
     check e, "fp8 on two streams, 3 runs: the same gradients, bit for bit"
+    ; accumulation on two streams, the way large runs it
+    lea rcx, [s_acc8]
+    call accum
+    ; every weight gradient here has few enough tiles to split its k. with no gpu
+    ; to fill nothing splits, and gemm_mx adds into R = C itself
+    mov ebx, [gpu_nsm]
+    mov dword [gpu_nsm], 0
+    mov rcx, [wg3]
+    call wrun
+    mov dword [tc_each], 0
+    mov rcx, [wg1]
+    mov rdx, [wg3]
+    lea r8, [lim_uns]
+    lea r9, [s_uns]
+    call tcmp
+    lea rcx, [s_accu]
+    call accum
+    mov [gpu_nsm], ebx
     mov dword [mdl_streams], 1
     mov dword [mdl_fp8], 0
 
@@ -1307,4 +1379,623 @@ t_whole:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; ---- tensor by tensor
+MAXTEN equ 64
+
+section .rdata
+align 8
+; limits on |g - ref| / |ref| by kind, about twice what an RTX 5070 Ti gives (the
+; same bits every run). measured, worst layer:
+;   fast vs naive   2.2e-3 4.0e-3 3.3e-3 4.2e-3 4.3e-3 3.8e-3 4.6e-3 1.4e-3
+;   fp8 vs bf16     0.036  0.068  0.068  0.077  0.077  0.068  0.085  0.030
+;   accumulation and unsplit: 4e-7 at worst, sums and add order only
+;        embedding  wqkv    wo      w1/w3   w2      attn norm  mlp norm  final norm
+lim_fast dq 4.5e-3,   8.0e-3, 6.6e-3, 8.4e-3, 8.6e-3, 7.6e-3,    9.3e-3,   2.8e-3
+lim_fp8  dq 0.072,    0.136,  0.137,  0.155,  0.154,  0.136,     0.170,    0.061
+lim_acc  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6
+lim_uns  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6
+; bin\model long, T 4096. measured: 1.7e-3 3.0e-3 2.5e-3 3.4e-3 3.5e-3 3.0e-3 3.8e-3
+; 4.2e-4, and fp8 0.029 0.067 0.066 0.070 0.070 0.070 0.075 0.010
+lim_fl   dq 3.4e-3,   6.0e-3, 5.1e-3, 6.8e-3, 7.0e-3, 6.0e-3,    7.7e-3,   8.5e-4
+lim_fl8  dq 0.058,    0.135,  0.133,  0.141,  0.141,  0.140,     0.150,    0.021
+c_acl    dq 1e-6
+s_fast   db "fast vs naive", 0
+s_fp8    db "fp8 vs bf16", 0
+s_acc    db "2 micro-batches vs the sum of each alone", 0
+s_acc8   db "the same in fp8, two streams", 0
+s_accu   db "the same with the fp8 weight gradients unsplit", 0
+s_uns    db "fp8 weight gradients unsplit vs split", 0
+s_lfast  db "T 4096, fast vs naive", 0
+s_lfp8   db "T 4096, fp8 vs bf16", 0
+tk_emb   db ", embedding", 0
+tk_qkv   db "wqkv", 0
+tk_o     db "wo", 0
+tk_13    db "w1/w3", 0
+tk_2     db "w2", 0
+tk_n1    db "attn norm", 0
+tk_n2    db "mlp norm", 0
+tk_nf    db ", final norm", 0
+s_layer  db ", layer ", 0
+s_worst  db ", worst tensor", 0
+align 8
+tk_names dq tk_emb, tk_qkv, tk_o, tk_13, tk_2, tk_n1, tk_n2, tk_nf
+
+section .bss
+alignb 8
+ntens    resq 1
+t_off    resq MAXTEN
+t_cnt    resq MAXTEN
+t_kind   resq MAXTEN
+t_lay    resq MAXTEN
+tc_each  resd 1                 ; 1 = a line per tensor, 0 = just the worst
+tc_off   resq 1
+tname    resb 256
+
+section .text
+
+; where every tensor sits in the parameters, for the model that's set up
+%macro tadd 3                   ; kind, layer, count (rax is taken)
+    mov rcx, [ntens]
+    lea rax, [t_off]
+    mov rdx, [tc_off]
+    mov [rax+rcx*8], rdx
+    lea rax, [t_cnt]
+    mov rdx, %3
+    mov [rax+rcx*8], rdx
+    add [tc_off], rdx
+    lea rax, [t_kind]
+    mov qword [rax+rcx*8], %1
+    lea rax, [t_lay]
+    mov [rax+rcx*8], %2
+    inc qword [ntens]
+%endmacro
+tensors:
+    push rbx
+    mov qword [ntens], 0
+    mov qword [tc_off], 0
+    mov r8, [mdl+MD_V]
+    imul r8, [mdl+MD_D]
+    tadd 0, r8, r8
+    xor ebx, ebx
+.l:
+    cmp rbx, [mdl+MD_L]
+    jae .norms
+    mov r8, [mdl+MD_QKV]
+    imul r8, [mdl+MD_D]
+    tadd 1, rbx, r8
+    mov r8, [mdl+MD_QD]
+    imul r8, [mdl+MD_D]
+    tadd 2, rbx, r8
+    mov r8, [mdl+MD_F]
+    imul r8, [mdl+MD_D]
+    add r8, r8
+    tadd 3, rbx, r8
+    mov r8, [mdl+MD_F]
+    imul r8, [mdl+MD_D]
+    tadd 4, rbx, r8
+    inc rbx
+    jmp .l
+.norms:
+    xor ebx, ebx
+.n:
+    cmp rbx, [mdl+MD_L]
+    jae .nf
+    tadd 5, rbx, [mdl+MD_D]
+    tadd 6, rbx, [mdl+MD_D]
+    inc rbx
+    jmp .n
+.nf:
+    tadd 7, rbx, [mdl+MD_D]
+    pop rbx
+    ret
+
+; rcx = the reference gradient, rdx = the one under test, r8 = the limits by kind,
+; r9 = what it is. |g - ref| / |ref| for every tensor on its own
+tcmp:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64                 ; [rsp+32] this error, [rsp+40] worst, [rsp+48] its tensor
+    mov rsi, rcx
+    mov rdi, rdx
+    mov r12, r8
+    mov r13, r9
+    xor ebx, ebx
+    mov r14d, 1                 ; all passed
+    xor r15d, r15d              ; the worst so far
+    mov qword [rsp+40], 0
+.t:
+    cmp rbx, [ntens]
+    jae .end
+    lea rax, [t_off]
+    mov r8, [rax+rbx*8]
+    lea rax, [t_cnt]
+    mov r9, [rax+rbx*8]
+    add r9, r8
+    xorpd xmm2, xmm2
+    xorpd xmm3, xmm3
+.e:
+    cvtss2sd xmm0, [rsi+r8*4]
+    cvtss2sd xmm1, [rdi+r8*4]
+    subsd xmm1, xmm0
+    mulsd xmm1, xmm1
+    addsd xmm2, xmm1
+    mulsd xmm0, xmm0
+    addsd xmm3, xmm0
+    inc r8
+    cmp r8, r9
+    jb .e
+    ; both all zeros is a match, not 0/0
+    xorpd xmm0, xmm0
+    addsd xmm3, xmm0
+    ucomisd xmm2, xmm0
+    jne .div
+    jp .div
+    jmp .got
+.div:
+    divsd xmm2, xmm3
+    sqrtsd xmm0, xmm2
+.got:
+    movsd [rsp+32], xmm0
+    ; over its limit? a nan is
+    lea rax, [t_kind]
+    mov rax, [rax+rbx*8]
+    movsd xmm1, [r12+rax*8]
+    comisd xmm1, xmm0
+    ja .in
+    xor r14d, r14d
+    mov r15, rbx
+    movsd [rsp+40], xmm0
+    jmp .show
+.in:
+    test r14d, r14d
+    jz .show
+    comisd xmm0, [rsp+40]
+    jbe .show
+    movsd [rsp+40], xmm0
+    mov r15, rbx
+.show:
+    cmp dword [tc_each], 0
+    je .next
+    mov rcx, rbx
+    mov rdx, r13
+    call tensor_name
+    lea rax, [t_kind]
+    mov rax, [rax+rbx*8]
+    movsd xmm1, [r12+rax*8]
+    movsd xmm2, [rsp+32]
+    comisd xmm1, xmm2
+    seta cl
+    movzx ecx, cl
+    lea rdx, [tname]
+    call t_okf
+.next:
+    inc rbx
+    jmp .t
+.end:
+    cmp dword [tc_each], 0
+    jne .out
+    mov rcx, r15
+    mov rdx, r13
+    call tensor_name
+    mov ecx, r14d
+    lea rdx, [tname]
+    movsd xmm2, [rsp+40]
+    call t_okf
+.out:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = tensor, rdx = title -> tname
+tensor_name:
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    lea rcx, [tname]
+    call fmt_str
+    mov rcx, rax
+    lea rax, [t_kind]
+    mov rax, [rax+rbx*8]
+    test rax, rax
+    jz .kind
+    cmp rax, 7
+    je .kind
+    lea rdx, [s_layer]
+    call fmt_str
+    mov rcx, rax
+    lea rax, [t_lay]
+    mov rdx, [rax+rbx*8]
+    call fmt_dec
+    mov byte [rax], ' '
+    lea rcx, [rax+1]
+.kind:
+    lea rax, [t_kind]
+    mov rax, [rax+rbx*8]
+    lea rdx, [tk_names]
+    mov rdx, [rdx+rax*8]
+    call fmt_str
+    mov byte [rax], 0
+    add rsp, 32
+    pop rbx
+    ret
+
+; rcx = a micro-batch to fill: random tokens for the model that's set up, their
+; sort, both on the gpu
+wbatch:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rdi, rcx
+    mov rax, [mdl+MD_M]
+    mov [wm], rax
+    mov ecx, 65536
+    call mem_alloc
+    mov [wtok], rax
+    mov ecx, 65536
+    call mem_alloc
+    mov [wsort], rax
+    mov rsi, [mdl+MD_T]
+    inc rsi
+    imul rsi, [mdl+MD_B]
+    xor ebx, ebx
+.tok:
+    lea rcx, [rng]
+    call rng_next
+    and eax, 511
+    mov rdx, [wtok]
+    mov [rdx+rbx*2], ax
+    inc rbx
+    cmp rbx, rsi
+    jb .tok
+    mov rcx, [wtok]
+    mov rdx, [mdl+MD_B]
+    mov r8, [mdl+MD_T]
+    mov r9, [wsort]
+    call model_sort
+    mov [rdi+MB_NU], rax
+    mov ecx, 65536
+    call gpu_alloc
+    mov [rdi+MB_TOK], rax
+    mov rcx, rax
+    mov rdx, [wtok]
+    mov r8d, 65536
+    call gpu_up
+    mov ecx, 65536
+    call gpu_alloc
+    mov [rdi+MB_POS], rax
+    mov rcx, [wm]
+    lea rdx, [rax+rcx*4]
+    mov [rdi+MB_UTOK], rdx
+    lea rdx, [rax+rcx*8]
+    mov [rdi+MB_UST], rdx
+    mov rcx, rax
+    mov rdx, [wsort]
+    mov r8d, 65536
+    call gpu_up
+    mov rax, [mdl+MD_B]
+    mov [rdi+MB_B], rax
+    mov rax, [mdl+MD_T]
+    mov [rdi+MB_T], rax
+    cvtsi2sd xmm1, qword [wm]
+    movsd xmm0, [c_one]
+    divsd xmm0, xmm1
+    cvtsd2ss xmm0, xmm0
+    movd [rdi+MB_SCALE], xmm0
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = out, edx = which batches (1 wmb, 2 wmb2, 3 both, without a zero in
+; between). xmm0 = the loss sum
+grads:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rbx, rcx
+    mov esi, edx
+    call model_zero
+    test esi, 1
+    jz .b
+    lea rcx, [wmb]
+    mov edx, FW_GRAD
+    call model_fwd
+    lea rcx, [wmb]
+    call model_bwd
+.b:
+    test esi, 2
+    jz .d
+    lea rcx, [wmb2]
+    mov edx, FW_GRAD
+    call model_fwd
+    lea rcx, [wmb2]
+    call model_bwd
+.d:
+    mov rcx, rbx
+    mov rdx, [d_grad]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    call model_loss
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = title. accumulation: two micro-batches into one d_grad (scale 1/2M, as the
+; trainer does it) against the two on their own, added here
+accum:
+    push rbx
+    push rsi
+    sub rsp, 56
+    mov rsi, rcx
+    mov eax, [wmb+MB_SCALE]
+    mov [rsp+48], eax
+    movd xmm0, eax
+    mulss xmm0, [c_halff]
+    movd [wmb+MB_SCALE], xmm0
+    movd [wmb2+MB_SCALE], xmm0
+    mov rcx, [wg3]
+    mov edx, 1
+    call grads
+    movsd [rsp+32], xmm0
+    mov rcx, [wg4]
+    mov edx, 2
+    call grads
+    addsd xmm0, [rsp+32]
+    movsd [rsp+32], xmm0
+    mov rcx, [wg5]
+    mov edx, 3
+    call grads
+    subsd xmm0, [rsp+32]
+    divsd xmm0, [rsp+32]
+    movq rax, xmm0
+    btr rax, 63
+    movq xmm0, rax
+    movsd [rsp+40], xmm0
+    mov rax, [wg3]
+    mov rdx, [wg4]
+    xor ecx, ecx
+.add:
+    movss xmm0, [rax+rcx*4]
+    addss xmm0, [rdx+rcx*4]
+    movss [rax+rcx*4], xmm0
+    inc rcx
+    cmp rcx, [mdl+MD_NP]
+    jb .add
+    mov dword [tc_each], 0
+    mov rcx, [wg3]
+    mov rdx, [wg5]
+    lea r8, [lim_acc]
+    mov r9, rsi
+    call tcmp
+    movsd xmm2, [rsp+40]
+    movsd xmm1, [c_acl]
+    comisd xmm1, xmm2
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_accl]
+    call t_okf
+    mov eax, [rsp+48]
+    mov [wmb+MB_SCALE], eax
+    mov [wmb2+MB_SCALE], eax
+    add rsp, 56
+    pop rsi
+    pop rbx
+    ret
+
+section .rdata
+align 4
+c_halff  dd 0.5
+m_accl   db "and their loss sums add up (relative)", 0
+
+; ---- fp8 keeping only E's bf16 copy, what the trainer runs (above, every matrix
+; has one). the layers' matmuls mustn't miss it and adamw goes in two launches:
+; two steps of each have to agree bit for bit
+section .rdata
+align 8
+opt      dq 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0      ; lr b1 b2 eps wd clip
+m_eg     db "fp8 with only E in bf16: the same gradients, bit for bit", 0
+m_ew     db "two adam16 steps in two launches: the same weights, bit for bit", 0
+m_em     db "and the same m and v", 0
+
+section .bss
+alignb 8
+eg       resq 2                 ; gradients of the first step, weights and m, v after
+ep       resq 2                 ; the second. [0] every matrix in bf16, [1] E only
+em       resq 2
+escr     resq 1
+
+section .text
+
+; ecx = slot
+efp_run:
+    push rbx
+    sub rsp, 32
+    mov ebx, ecx
+    mov ecx, 2
+    call model_setup
+    mov ecx, 11
+    call model_init
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    lea rdx, [eg]
+    mov [rdx+rbx*8], rax
+    mov rcx, rax
+    call wrun
+    lea rcx, [opt]
+    mov edx, 1
+    call model_step
+    mov rcx, [escr]
+    call wrun
+    lea rcx, [opt]
+    mov edx, 2
+    call model_step
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    lea rdx, [ep]
+    mov [rdx+rbx*8], rax
+    mov rcx, rax
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    lea rdx, [em]
+    mov [rdx+rbx*8], rax
+    mov rcx, rax
+    mov rdx, [d_adm]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    add rsp, 32
+    pop rbx
+    ret
+
+%macro sameb 2                  ; a pair of host buffers, the check's name
+    mov rsi, [%1]
+    mov rdi, [%1+8]
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    repe cmpsb
+    sete cl
+    movzx ecx, cl
+    lea rdx, [%2]
+    call t_ok
+%endmacro
+
+t_efp8:
+    push rsi
+    push rdi
+    sub rsp, 40
+    say "fp8 with only E's bf16 copy, adam16", 13, 10
+    mov dword [mdl_fast], 1
+    mov dword [mdl_fp8], 1
+    mov dword [mdl_adam16], 1
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [escr], rax
+    mov dword [mdl_bfall], 1
+    xor ecx, ecx
+    call efp_run
+    mov dword [mdl_bfall], 0
+    mov ecx, 1
+    call efp_run
+    sameb eg, m_eg
+    sameb ep, m_ew
+    sameb em, m_em
+    mov dword [mdl_bfall], 1
+    mov dword [mdl_fp8], 0
+    mov dword [mdl_adam16], 0
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+; ---- long rows: T 4096, fast against naive, fp8, and recompute (long.cfg's long
+; phase). small, so the naive attention scores fit
+t_long:
+    push rsi
+    push rdi
+    sub rsp, 40
+    say "whole model, 2 layers, d 128, T 4096, vocab 512", 13, 10
+    mov qword [mdl+MD_L], 2
+    mov qword [mdl+MD_D], 128
+    mov qword [mdl+MD_H], 2
+    mov qword [mdl+MD_KVH], 1
+    mov qword [mdl+MD_F], 384
+    mov qword [mdl+MD_V], 512
+    mov qword [mdl+MD_T], 4096
+    mov qword [mdl+MD_B], 1
+    mov qword [mdl+MD_NAIVE], 1
+    mov rax, __?float64?__(10000.0)
+    mov [mdl+MD_ROPE], rax
+    mov dword [mdl_fast], 1
+    mov dword [mdl_fp8], 1
+    mov dword [mdl_bfall], 1
+    mov ecx, 2
+    call model_setup
+    mov ecx, 11
+    call model_init
+    mov dword [mdl_fp8], 0
+    lea rcx, [wmb]
+    call wbatch
+    call tensors
+%macro wga 1
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [%1], rax
+%endmacro
+    wga wg1
+    wga wg2
+    wga wg3
+    wga wg4
+    wga wg5
+    mov dword [mdl_fast], 0
+    mov rcx, [wg1]
+    call wrun
+    mov dword [mdl_fast], 1
+    mov rcx, [wg2]
+    call wrun
+    mov dword [tc_each], 1
+    mov rcx, [wg1]
+    mov rdx, [wg2]
+    lea r8, [lim_fl]
+    lea r9, [s_lfast]
+    call tcmp
+    mov dword [mdl_fp8], 1
+    mov rcx, [wg3]
+    call wrun
+    mov rcx, [wg2]
+    mov rdx, [wg3]
+    lea r8, [lim_fl8]
+    lea r9, [s_lfp8]
+    call tcmp
+    mov dword [mdl_recomp], 1
+    mov ecx, 2
+    call model_setup
+    mov ecx, 11
+    call model_init
+    mov rcx, [wg5]
+    call wrun
+    mov dword [mdl_fp8], 0
+    mov rcx, [wg4]
+    call wrun
+    mov rsi, [wg2]
+    mov rdi, [wg4]
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    repe cmpsb
+    check e, "recompute=1: the same bf16 gradients as without, bit for bit"
+    mov rsi, [wg3]
+    mov rdi, [wg5]
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    repe cmpsb
+    check e, "recompute=1: the same fp8 gradients as without, bit for bit"
+    mov dword [mdl_recomp], 0
+    add rsp, 40
+    pop rdi
+    pop rsi
     ret

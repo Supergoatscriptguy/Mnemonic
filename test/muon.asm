@@ -1,7 +1,9 @@
 ; muon=1: two optimizer steps on a tiny model from random gradients, against the same
 ; math on the cpu with every bf16 rounding redone (the matmuls only differ in the
 ; order they add). E and the norm weights go through adam as before (checked on the
-; first step). then the first step again, bit for bit
+; first step). then the first step again, bit for bit. all of it once with one layer,
+; and once with two under fp8 keeping only E's bf16 copy (the second layer's offsets,
+; and the fp8 weight copies following muon's step)
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -15,8 +17,9 @@ TF    equ 384                   ; so the gate and up blocks are tall
 TV    equ 512
 E     equ TV * TD
 QKV   equ 3 * TD
-NDEC  equ E + TD * (QKV + TD + 3 * TF)
-NP    equ NDEC + 3 * TD
+LSIZE equ TD * (QKV + TD + 3 * TF)
+NDMAX equ E + 2 * LSIZE         ; room for two layers, [ndec] and [np] are the run's
+NPMAX equ NDMAX + 5 * TD
 NKMAX equ TF * TD
 SMAX  equ TD
 
@@ -45,15 +48,22 @@ NBLOCKS equ 7
 
 section .bss
 alignb 16
-hg      resd NP                 ; the gradients, hg2 right behind
-hg2     resd NP
-hw0     resd NP                 ; weights before
-hw1     resd NP                 ; after step 1, from the gpu
-hw2     resd NP                 ; after step 2
-hwx     resd NP                 ; after, from the cpu
-hm      resd NP                 ; the cpu's momentum, bf16 values
-hmg     resw NDEC - E           ; the gpu's, muon params only
-hbf     resw NP
+hg      resd NPMAX * 2          ; the two steps' gradients, the second at [phg2]
+hw0     resd NPMAX              ; weights before
+hw1     resd NPMAX              ; after step 1, from the gpu
+hw2     resd NPMAX              ; after step 2
+hwx     resd NPMAX              ; after, from the cpu
+hm      resd NPMAX              ; the cpu's momentum, bf16 values
+hmg     resw NDMAX - E          ; the gpu's, muon params only
+hbf     resw NPMAX
+nl      resq 1
+ndec    resq 1
+np      resq 1
+nbf     resq 1                  ; params with a bf16 copy
+phg2    resq 1
+loff    resq 1                  ; the layer a block is in, as a param offset
+htok    resw 2 * 65
+mb      resb MB_SIZE
 pg      resq 1                  ; the step being redone: its gradient,
 pw      resq 1                  ; the weights it started from,
 pa      resq 1                  ; and what the gpu made of them
@@ -80,7 +90,42 @@ start:
     xor ecx, ecx
     call pool_init
     call model_config           ; no config: the muon defaults
-    mov qword [mdl+MD_L], 1
+    say "one layer", 13, 10
+    mov ecx, 1
+    call run
+    say "two layers, fp8 with only E's bf16 copy", 13, 10
+    mov dword [mdl_fp8], 1
+    mov dword [mdl_bfall], 0
+    mov ecx, 2
+    call run
+    jmp t_done
+
+; ecx = layers
+run:
+    push rbx
+    sub rsp, 32
+    mov [nl], rcx
+    imul rax, rcx, LSIZE
+    add rax, E
+    mov [ndec], rax
+    lea rcx, [rcx*2+1]
+    imul rcx, rcx, TD
+    add rax, rcx
+    mov [np], rax
+    mov [nbf], rax
+    cmp dword [mdl_fp8], 0
+    je .allbf
+    mov qword [nbf], E
+.allbf:
+    lea rdx, [hg]
+    lea rax, [rdx+rax*4]
+    mov [phg2], rax
+    lea rdi, [hm]               ; momentum starts from zero again
+    mov ecx, NPMAX
+    xor eax, eax
+    rep stosd
+    mov rax, [nl]
+    mov [mdl+MD_L], rax
     mov qword [mdl+MD_D], TD
     mov qword [mdl+MD_H], 2
     mov qword [mdl+MD_KVH], 2
@@ -93,7 +138,8 @@ start:
     mov dword [mdl_muon], 1
     mov ecx, 2
     call model_setup
-    cmp qword [mdl+MD_NP], NP
+    mov rax, [np]
+    cmp qword [mdl+MD_NP], rax
     check e, "param count as expected"
     mov ecx, 7
     call model_init
@@ -111,7 +157,9 @@ start:
     lea rax, [hg]
     movss [rax+rbx*4], xmm0
     inc ebx
-    cmp ebx, NP * 2
+    mov rax, [np]
+    add rax, rax
+    cmp rbx, rax
     jb .g
 
     lea rcx, [hw0]
@@ -139,15 +187,17 @@ start:
     xor ecx, ecx
     mov rdx, E
     call maxdiff
-    mov rcx, NDEC
-    mov rdx, NP - NDEC
+    mov rcx, [ndec]
+    mov rdx, [np]
+    sub rdx, rcx
     call maxdiff
     close_to 0.0, 1e-6, "adam on E and the norms matches the cpu (max abs diff)"
 
     ; the bf16 copy follows the new weights
     lea rcx, [hbf]
     mov rdx, [d_bf]
-    mov r8d, NP * 2
+    mov r8, [nbf]
+    add r8, r8
     call gpu_down
     xor ecx, ecx
     xor ebx, ebx                ; mismatches
@@ -165,18 +215,22 @@ start:
     inc ebx
 .bfok:
     inc ecx
-    cmp ecx, NP
+    cmp rcx, [nbf]
     jb .bfc
     test ebx, ebx
     check z, "the bf16 copy is the new weights rounded"
+    cmp dword [mdl_fp8], 0
+    je .nof8
+    call fp8_follows
+.nof8:
 
     ; a second step, so the momentum and its nesterov term are in it
-    lea rcx, [hg2]
+    mov rcx, [phg2]
     mov edx, 2
     call gpu_step
     lea rcx, [hw2]
     call get_w
-    lea rax, [hg2]
+    mov rax, [phg2]
     mov [pg], rax
     lea rax, [hw1]
     mov [pw], rax
@@ -190,7 +244,9 @@ start:
     lea rcx, [hmg]
     mov rdx, [d_adm]
     add rdx, E * 2
-    mov r8d, (NDEC - E) * 2
+    mov r8, [ndec]
+    sub r8, E
+    add r8, r8
     call gpu_down
     xor ecx, ecx
     xor ebx, ebx                ; values more than one bf16 step apart
@@ -209,7 +265,9 @@ start:
     inc ebx
 .mcok:
     inc ecx
-    cmp ecx, NDEC - E
+    mov rax, [ndec]
+    sub rax, E
+    cmp rcx, rax
     jb .mc
     test ebx, ebx
     check z, "muon's momentum matches the cpu"
@@ -217,7 +275,8 @@ start:
     ; and it's deterministic
     mov rcx, [d_params]
     lea rdx, [hw0]
-    mov r8d, NP * 4
+    mov r8, [np]
+    shl r8, 2
     call gpu_up
     call model_adam0
     lea rcx, [hg]
@@ -227,10 +286,59 @@ start:
     call get_w
     lea rsi, [hwx]
     lea rdi, [hw1]
-    mov ecx, NP
+    mov rcx, [np]
     repe cmpsd
     check e, "the same step twice: the same weights, bit for bit"
-    jmp t_done
+    add rsp, 32
+    pop rbx
+    ret
+
+; the fp8 copies are what the forward reads: after a step its loss has to be the
+; same as after making them again from the new weights
+fp8_follows:
+    push rbx
+    sub rsp, 48                 ; [rsp+32] = the loss
+    xor ebx, ebx
+.t:
+    mov eax, ebx
+    imul eax, eax, 37
+    and eax, TV - 1
+    lea rdx, [htok]
+    mov [rdx+rbx*2], ax
+    inc ebx
+    cmp ebx, 2 * 65
+    jb .t
+    mov ecx, 4096
+    call gpu_alloc
+    mov [mb+MB_TOK], rax
+    mov rcx, rax
+    lea rdx, [htok]
+    mov r8d, 2 * 65 * 2
+    call gpu_up
+    mov qword [mb+MB_B], 2
+    mov qword [mb+MB_T], 64
+    mov eax, __?float32?__(0.0078125)
+    mov [mb+MB_SCALE], eax
+    call floss
+    movsd [rsp+32], xmm0
+    call model_cast
+    call floss
+    movq rax, xmm0
+    cmp rax, [rsp+32]
+    check e, "fp8 copies follow muon's step (same loss as after model_cast)"
+    add rsp, 48
+    pop rbx
+    ret
+
+floss:
+    sub rsp, 40
+    call model_zero
+    lea rcx, [mb]
+    mov edx, FW_LOSS
+    call model_fwd
+    call model_loss
+    add rsp, 40
+    ret
 
 ; rcx = the gradient, rdx = the step number
 gpu_step:
@@ -239,7 +347,8 @@ gpu_step:
     mov rbx, rdx
     mov rdx, rcx
     mov rcx, [d_grad]
-    mov r8d, NP * 4
+    mov r8, [np]
+    shl r8, 2
     call gpu_up
     lea rcx, [opt]
     mov rdx, rbx
@@ -255,6 +364,8 @@ worst_block:
     sub rsp, 32
     xorpd xmm0, xmm0
     movsd [worst], xmm0
+    mov qword [loff], 0
+.layer:
     xor ebx, ebx
 .blk:
     imul rax, rbx, 24
@@ -264,6 +375,7 @@ worst_block:
     imul rax, [rcx+16]
     mov rdx, rax                ; elements
     mov rcx, [rcx]              ; offset
+    add rcx, [loff]
     call block_err
     movsd xmm1, [worst]
     ucomisd xmm1, xmm1          ; a nan stays
@@ -274,6 +386,10 @@ worst_block:
     inc ebx
     cmp ebx, NBLOCKS
     jb .blk
+    add qword [loff], LSIZE
+    imul rax, [nl], LSIZE
+    cmp [loff], rax
+    jb .layer
     movsd xmm0, [worst]
     add rsp, 32
     pop rbx
@@ -283,7 +399,8 @@ worst_block:
 get_w:
     sub rsp, 40
     mov rdx, [d_params]
-    mov r8d, NP * 4
+    mov r8, [np]
+    shl r8, 2
     call gpu_down
     add rsp, 40
     ret
@@ -330,7 +447,7 @@ reference:
     mulsd xmm1, xmm1
     addsd xmm0, xmm1
     inc ecx
-    cmp ecx, NP
+    cmp rcx, [np]
     jb .n
     cvtsd2ss xmm0, xmm0
     sqrtss xmm0, xmm0
@@ -348,8 +465,10 @@ reference:
     movss [nlrwd], xmm1
     mov rsi, [pw]
     lea rdi, [hwx]
-    mov ecx, NP
+    mov rcx, [np]
     rep movsd
+    mov qword [loff], 0
+.layer:
     xor ebx, ebx
 .b:
     imul rax, rbx, 24
@@ -358,18 +477,24 @@ reference:
     mov rdx, [rcx+8]
     mov r8, [rcx+16]
     mov rcx, [rcx]
+    add rcx, [loff]
     call ref_block
     inc ebx
     cmp ebx, NBLOCKS
     jb .b
+    add qword [loff], LSIZE
+    imul rax, [nl], LSIZE
+    cmp [loff], rax
+    jb .layer
     cmp dword [adamon], 0       ; ref_adam only does step 1
     je .done
     xor ecx, ecx
     mov rdx, E
     mov r8d, 1                  ; E decays, the norms don't
     call ref_adam
-    mov rcx, NDEC
-    mov rdx, NP - NDEC
+    mov rcx, [ndec]
+    mov rdx, [np]
+    sub rdx, rcx
     xor r8d, r8d
     call ref_adam
 .done:

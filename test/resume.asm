@@ -6,7 +6,10 @@
 ; then all of it again with fp8=1 adam16=1: the fp8 weight copies get rebuilt on
 ; load, and the bf16 moments go through the f32 ones in the checkpoint. and again
 ; with muon=1, whose momentum sits in adam's m. last, a straight run with
-; recompute=1 on two streams has to end on the same bytes as the fp8 one
+; recompute=1 on two streams has to end on the same bytes as the fp8 one.
+; then the trainer's guards: init= (the weights and nothing else), a run that
+; turns to nan (stops, the good checkpoint stays), each part of that guard by
+; itself, a misspelled setting and a cfg line without '='
 default rel
 bits 64
 %include "lib.inc"
@@ -63,6 +66,51 @@ pat_h    db "checkpoints\restest_h\*.ckpt", 0
 log_h    db "logs\restest_h.log", 0
 end_h    db "checkpoints\restest_h\step_00000040.ckpt", 0
 before_h db "checkpoints\restest_h\before_long.ckpt", 0
+run_i    db "bin\train.exe tiny run=restest_i data=scratch\restest\*.tok init=checkpoints\restest_a\step_00000040.ckpt lr=0 stop_at=1", 0
+pat_i    db "checkpoints\restest_i\*.ckpt", 0
+log_i    db "logs\restest_i.log", 0
+end_i    db "checkpoints\restest_i\step_00000001.ckpt", 0
+m_reset  db "adam started from zero: v = 5 m^2 everywhere after the step", 0
+m_noi    db "init= wrote a checkpoint like the one it started from", 0
+run_n1   db "bin\train.exe tiny run=restest_n data=scratch\restest\*.tok stop_at=5", 0
+run_n2   db "bin\train.exe tiny run=restest_n data=scratch\restest\*.tok lr=1e40", 0
+run_n3   db "bin\train.exe tiny run=restest_n data=scratch\restest\*.tok lr=1e40 save_every=1 keep=1", 0
+pat_n    db "checkpoints\restest_n\*.ckpt", 0
+log_n    db "logs\restest_n.log", 0
+end_n    db "checkpoints\restest_n\step_00000005.ckpt", 0
+good_n   db "scratch\restest\good.ckpt", 0
+s_nanmsg db "gradient norm isn't a number", 0
+s_badmsg db "state aren't numbers", 0
+m_kept   db "the good checkpoint is still there, unchanged", 0
+run_k    db "bin\train.exe tiny run=restest_k data=scratch\restest\*.tok lerning_rate=1", 0
+log_k    db "logs\restest_k.log", 0
+; the guard's parts one at a time. p resumes from the good checkpoint with one thing
+; poisoned in it, q is a chat file with nothing to learn: loss 0/0, gradients 0
+s_dir_p  db "checkpoints\restest_p", 0
+run_p    db "bin\train.exe tiny run=restest_p data=scratch\restest\*.tok stop_at=6", 0
+pat_p    db "checkpoints\restest_p\*.ckpt", 0
+log_p    db "logs\restest_p.log", 0
+end_p    db "checkpoints\restest_p\step_00000005.ckpt", 0
+bad_p    db "scratch\restest\bad.ckpt", 0
+s_saved  db "saved step", 0
+m_gnorm  db "a finite loss with an inf gradient norm stops too, exit code 6", 0
+m_vinf   db "inf in adam's v alone: the save is refused, exit code 6", 0
+m_left   db "and the checkpoint it started from is untouched", 0
+run_q    db "bin\train.exe tiny run=restest_q data=scratch\restest\none.chat stop_at=1", 0
+pat_q    db "checkpoints\restest_q\*.ckpt", 0
+log_q    db "logs\restest_q.log", 0
+none_q   db "scratch\restest\none.chat", 0
+part0    db "scratch\restest\part_0.tok", 0
+tiny_cfg db "train\tiny.cfg", 0
+noeq_cfg db "scratch\restest\noeq.cfg", 0
+noeq_add db 13, 10, "stop_at = 1", 13, 10, "fp8 1", 13, 10
+NOEQLEN  equ $ - noeq_add
+run_l    db "bin\train.exe ..\scratch\restest\noeq run=restest_k", 0
+align 16
+c_abs    dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
+c_five   dd 5.0
+c_rel    dd 1.0e-5
+c_floor  dd 1.0e-30
 align 8
 ; a round: straight run, stopped run, resumed run, their checkpoint patterns and
 ; logs, the stopped run's checkpoint, and the two final ones
@@ -79,6 +127,7 @@ code     resd 1
 fa       resq 1
 fb       resq 1
 sza      resq 1
+npar     resq 1
 fh       resq 1
 namebuf  resb 256
 
@@ -102,6 +151,18 @@ start:
     call recomputed
     say "long_ctx=256 for the second half", 13, 10
     call phased
+    say "init=", 13, 10
+    call inited
+    say "a run that stops being numbers", 13, 10
+    call diverging
+    say "a misspelled setting", 13, 10
+    call misspelled
+    say "the guard, part by part", 13, 10
+    call gnorm_only
+    call v_only
+    call loss_only
+    say "a cfg line without '='", 13, 10
+    call no_equals
     jmp t_done
 
 ; the same command twice: stops with 5 where the long phase starts, then finishes
@@ -130,6 +191,382 @@ phased:
     test eax, eax
     check nz, "with its final checkpoint"
     add rsp, 40
+    ret
+
+; init=: one step at lr 0 from the straight run's end. the weights have to come
+; over untouched, and adam has to start from nothing: after its first step
+; m = (1-b1) g and v = (1-b2) g^2, so v = 5 m^2 (beta1 0.9, beta2 0.95). any m or v
+; carried over breaks that
+inited:
+    push rsi
+    push rdi
+    sub rsp, 40
+    lea rcx, [pat_i]
+    call wipe
+    lea rcx, [log_i]
+    call file_delete
+    lea rcx, [run_i]
+    call run
+    cmp eax, 2
+    check e, "one step from another run's weights"
+    lea rcx, [end_a]
+    call file_read_all
+    mov rsi, rax
+    mov [sza], rdx
+    lea rcx, [end_i]
+    call file_read_all
+    mov rdi, rax
+    test rax, rax
+    jz .none
+    cmp rdx, [sza]
+    jne .none
+    cmp qword [rdi+CK_STEP], 1
+    check e, "the step count starts over"
+    mov rax, [sza]
+    sub rax, CK_SIZE
+    xor edx, edx
+    mov ecx, 12                 ; f32 weights, m, v
+    div rcx
+    mov [npar], rax
+    mov r8, rax                 ; params
+    push rsi
+    push rdi
+    add rsi, CK_SIZE
+    add rdi, CK_SIZE
+    mov rcx, r8
+    repe cmpsd
+    pop rdi
+    pop rsi
+    check e, "the weights are the other run's, bit for bit"
+    mov r8, [npar]
+    lea rdi, [rdi+CK_SIZE]
+    lea rsi, [rdi+r8*4]         ; m
+    lea rdi, [rsi+r8*4]         ; v
+    xor ecx, ecx
+    xor r9d, r9d                ; off
+    xor r10d, r10d              ; m not 0
+.e:
+    vmovss xmm0, [rsi+rcx*4]
+    vxorps xmm2, xmm2, xmm2
+    vucomiss xmm0, xmm2
+    je .z
+    inc r10
+.z:
+    vmulss xmm0, xmm0, xmm0
+    vmulss xmm0, xmm0, [c_five]
+    vmovss xmm1, [rdi+rcx*4]
+    vsubss xmm0, xmm0, xmm1
+    vandps xmm0, xmm0, [c_abs]
+    vmulss xmm1, xmm1, [c_rel]
+    vaddss xmm1, xmm1, [c_floor]
+    vcomiss xmm1, xmm0
+    ja .ok                      ; a nan counts as off
+    inc r9
+.ok:
+    inc rcx
+    cmp rcx, r8
+    jb .e
+    test r10, r10
+    setnz al
+    test r9, r9
+    setz cl
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_reset]
+    call t_ok
+    jmp .out
+.none:
+    xor ecx, ecx
+    lea rdx, [m_noi]
+    call t_ok
+.out:
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+; 5 good steps, then an lr that's inf in f32. without the two guards the run goes
+; on and, with keep=1, the nan checkpoint is all that's left
+diverging:
+    sub rsp, 40
+    lea rcx, [pat_n]
+    call wipe
+    lea rcx, [log_n]
+    call file_delete
+    lea rcx, [run_n1]
+    call run
+    cmp eax, 2
+    check e, "5 good steps first"
+    lea rcx, [end_n]
+    lea rdx, [good_n]
+    call file_copy
+    ; loss and grad norm: the step after the bad update reads nan
+    lea rcx, [run_n2]
+    call run
+    cmp eax, 6
+    check e, "a nan loss stops the run with exit code 6"
+    lea rcx, [log_n]
+    lea rdx, [s_nanmsg]
+    call logged
+    check nz, "and the log says it was the loss or the gradient norm"
+    ; save_every=1: the save comes before any step could show a nan
+    lea rcx, [run_n3]
+    call run
+    cmp eax, 6
+    check e, "a save of bad weights is refused, exit code 6"
+    lea rcx, [log_n]
+    lea rdx, [s_badmsg]
+    call logged
+    check nz, "and the log says it was the weights"
+    lea rcx, [end_n]
+    lea rdx, [good_n]
+    lea r8, [m_kept]
+    call same
+    lea rcx, [pat_n]
+    call count
+    cmp rax, 1
+    check e, "and no other checkpoint was written (no tmp.ckpt left either)"
+    add rsp, 40
+    ret
+
+misspelled:
+    sub rsp, 40
+    lea rcx, [log_k]
+    call file_delete
+    lea rcx, [run_k]
+    call run
+    cmp eax, 1
+    check e, "lerning_rate=1 is refused"
+    lea rcx, [log_k]
+    call file_exists
+    test eax, eax
+    check z, "before the run so much as opens its log"
+    add rsp, 40
+    ret
+
+; big final norm weights: the loss is about 9e8, and every gradient still fits an f32
+; but the sum of their squares doesn't (4e8 to 7e8 give inf; 1e9 is nan already,
+; which a check for nan alone would catch). clipping by an inf norm zeroes them,
+; so the weights stay fine and the save's own check wouldn't notice
+gnorm_only:
+    sub rsp, 40
+    mov rcx, -128               ; the last d_model weights
+    xor edx, edx
+    mov r8d, 128
+    mov r9d, __?float32?__(5.0e8)
+    call poisoned
+    cmp eax, 6
+    lea rdx, [m_gnorm]
+    sete cl
+    movzx ecx, cl
+    call t_ok
+    lea rcx, [log_p]
+    lea rdx, [s_nanmsg]
+    call logged
+    check nz, "it was the report that caught it"
+    call untouched
+    add rsp, 40
+    ret
+
+; the last v of all. its own update is m / inf = 0, so the loss, the gradients and
+; the weights all stay finite
+v_only:
+    sub rsp, 40
+    mov rcx, -1
+    mov edx, 2
+    mov r8d, 1
+    mov r9d, 0x7f800000
+    call poisoned
+    cmp eax, 6
+    lea rdx, [m_vinf]
+    sete cl
+    movzx ecx, cl
+    call t_ok
+    lea rcx, [log_p]
+    lea rdx, [s_badmsg]
+    call logged
+    check nz, "it was the save that caught it"
+    call untouched
+    add rsp, 40
+    ret
+
+; rcx = index from an array's end (negative), edx = which array (0 weights, 1 m,
+; 2 v), r8d = how many floats, r9d = what they become. runs one step from the good
+; checkpoint changed like that, eax = the exit code
+poisoned:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rcx
+    mov esi, edx
+    mov edi, r8d
+    mov r12d, r9d
+    lea rcx, [s_dir_p]
+    call make_dir
+    lea rcx, [pat_p]
+    call wipe
+    lea rcx, [log_p]
+    call file_delete
+    lea rcx, [good_n]
+    call file_read_all
+    mov r13, rax
+    mov [sza], rdx
+    lea rax, [rdx-CK_SIZE]
+    xor edx, edx
+    mov ecx, 12
+    div rcx                     ; rax = params
+    inc esi
+    imul rax, rsi
+    add rax, rbx
+    lea rax, [r13+rax*4+CK_SIZE]
+.f:
+    mov [rax], r12d
+    add rax, 4
+    dec edi
+    jnz .f
+    lea rcx, [bad_p]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, r13
+    mov r8, [sza]
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rcx, [bad_p]
+    lea rdx, [end_p]
+    call file_copy
+    lea rcx, [run_p]
+    call run
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+untouched:
+    sub rsp, 40
+    lea rcx, [end_p]
+    lea rdx, [bad_p]
+    lea r8, [m_left]
+    call same
+    lea rcx, [pat_p]
+    call count
+    cmp rax, 1
+    check e, "and it's the only one"
+    add rsp, 40
+    ret
+
+; part 0 flagged as chat data, with no MASKBIT anywhere
+loss_only:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    or qword [rbx+TF_FLAGS], 1
+    lea rcx, [none_q]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rcx, [pat_q]
+    call wipe
+    lea rcx, [log_q]
+    call file_delete
+    lea rcx, [run_q]
+    call run
+    cmp eax, 6
+    check e, "a nan loss with zero gradients stops too, exit code 6"
+    lea rcx, [log_q]
+    lea rdx, [s_nanmsg]
+    call logged
+    check nz, "it was the report that caught it"
+    lea rcx, [log_q]
+    lea rdx, [s_saved]
+    call logged
+    check z, "and nothing was saved"
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; tiny.cfg with a "fp8 1" at the end. read the old way it would just train
+no_equals:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [tiny_cfg]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    lea rcx, [noeq_cfg]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    lea rdx, [noeq_add]
+    mov r8d, NOEQLEN
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rcx, [log_k]
+    call file_delete
+    lea rcx, [run_l]
+    call run
+    cmp eax, 1
+    check e, "it's refused"
+    lea rcx, [log_k]
+    call file_exists
+    test eax, eax
+    check z, "before the run opens its log"
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = a log, rdx = text. zf clear if it's in there
+logged:
+    push rbx
+    sub rsp, 32
+    mov rbx, rdx
+    call file_read_all
+    mov rcx, rax
+    mov r8, rbx
+    call has
+    test eax, eax
+    add rsp, 32                 ; add would clobber zf
+    pop rbx
+    test eax, eax
+    ret
+
+; rcx = pattern. rax = how many files match
+count:
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    mov ecx, 1 << 16
+    call mem_alloc
+    mov rcx, rbx
+    mov rdx, rax
+    mov r8d, 1 << 16
+    call file_find
+    add rsp, 32
+    pop rbx
     ret
 
 ; a straight recompute=1 run against the fp8 round's straight run

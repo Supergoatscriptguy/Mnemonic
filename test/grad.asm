@@ -1,13 +1,15 @@
 ; stage 5 test: the naive model in f32, gradients against finite differences.
 ; a tiny model with awkward sizes, random tokens. for every parameter tensor, nudge
 ; it along a direction u and compare (L(w + eu) - L(w - eu)) / 2e with g.u, once
-; along the gradient itself and once along a random direction
+; along the gradient itself and once along a random direction. then all of it again
+; with the chat mask on
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
 %include "lib.inc"
 %include "gpu/cuda.inc"
 %include "model/model.inc"
+%include "tokenizer/tok.inc"
 %include "test/check.inc"
 
 TL  equ 2                       ; layers
@@ -26,7 +28,6 @@ c_eps   dq 1e-3
 c_shift dq 2e-4                 ; aim for a loss change this big, well above f32 noise
 c_tol   dq 3e-3
 c_half  dq 0.5
-c_m     dq 27.0                 ; TM
 m_loss  db "loss at init = ln(97) +- 0.05", 0
 
 section .bss
@@ -39,6 +40,7 @@ w0      resq 1                  ; params, host copy
 g0      resq 1                  ; gradient
 u       resq 1                  ; direction
 loss0   resq 1
+ldiv    resq 1                  ; f64, how many targets the loss is a mean over
 eps     resq 1
 tname   resb 64
 ; t_adam16's f32 constants: b1 b2 1-b1 1-b2 -lr eps -lr*wd, then bc1 bc2 for steps 1, 2
@@ -123,6 +125,8 @@ start:
     mov eax, __?float32?__(0.037037037037037035)    ; 1/TM
     mov [mb+MB_SCALE], eax
     mov dword [mb+MB_FLAGS], 0
+    mov rax, __?float64?__(27.0)    ; TM
+    mov [ldiv], rax
 
     ; loss at init
     call loss
@@ -138,13 +142,6 @@ start:
     subsd xmm0, xmm1
     close_to 0.0, 0.05, "loss at init is about ln(97)"
 
-    ; the gradient, and a copy of the weights to nudge
-    call model_zero
-    lea rcx, [mb]
-    mov edx, FW_GRAD
-    call model_fwd
-    lea rcx, [mb]
-    call model_bwd
     mov rbx, [mdl+MD_NP]
     lea rcx, [rbx*4]
     call mem_alloc
@@ -155,12 +152,33 @@ start:
     lea rcx, [rbx*4]
     call mem_alloc
     mov [u], rax
-    mov rcx, [g0]
-    mov rdx, [d_grad]
-    lea r8, [rbx*4]
-    call gpu_down
     mov rcx, [w0]
     mov rdx, [d_params]
+    lea r8, [rbx*4]
+    call gpu_down
+    call allfd
+    call t_adam
+    call t_overfit
+    call t_adam16
+    call t_mask
+    jmp t_done
+
+; the gradient at w0 into g0, then every tensor against finite differences
+allfd:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 40
+    call model_zero
+    lea rcx, [mb]
+    mov edx, FW_GRAD
+    call model_fwd
+    lea rcx, [mb]
+    call model_bwd
+    mov rbx, [mdl+MD_NP]
+    mov rcx, [g0]
+    mov rdx, [d_grad]
     lea r8, [rbx*4]
     call gpu_down
 
@@ -237,10 +255,76 @@ start:
     lea r8, [n_nf]
     mov r9, -1
     call fdcheck
-    call t_adam
-    call t_overfit
-    call t_adam16
-    jmp t_done
+    add rsp, 40
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; chat training: only MASKBIT tokens are targets, the rest of dlogits has to be
+; zero and the scale is 1 / targets, as train.asm does it. nothing else turns it on
+t_mask:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    say "chat mask on, a random half of the tokens are targets", 13, 10
+    mov rcx, [d_params]         ; the adam tests moved the weights
+    mov rdx, [w0]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_up
+    ; leave every position a real dlogits first. an ignored one that doesn't get
+    ; zeroed would otherwise hold whatever the last test left, next to nothing
+    ; after the overfit
+    call model_zero
+    lea rcx, [mb]
+    mov edx, FW_GRAD
+    call model_fwd
+    mov rsi, [htok]
+    xor ebx, ebx                ; token
+    xor edi, edi                ; targets: a row's first token is never one
+.t:
+    lea rcx, [rng]
+    call rng_next
+    test eax, 1
+    jz .next
+    or word [rsi+rbx*2], MASKBIT
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, TT + 1
+    div ecx
+    test edx, edx
+    jz .next
+    inc edi
+.next:
+    inc ebx
+    cmp ebx, TB * (TT + 1)
+    jb .t
+    mov rcx, [mb+MB_TOK]
+    mov rdx, rsi
+    mov r8d, 4096
+    call gpu_up
+    cvtsi2sd xmm1, edi
+    movsd [ldiv], xmm1
+    movsd xmm0, [c_one]
+    divsd xmm0, xmm1
+    cvtsd2ss xmm0, xmm0
+    movd [mb+MB_SCALE], xmm0
+    mov dword [mb+MB_FLAGS], 1
+    call loss
+    mov rax, __?float64?__(4.574710978503383)
+    movq xmm1, rax
+    ; the weights are still as initialized, so it's ln(97) per target
+    subsd xmm0, xmm1
+    close_to 0.0, 0.15, "masked loss is a mean over the targets, about ln(97)"
+    call allfd
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
 
 section .rdata
 n_emb   db "embedding", 0
@@ -785,7 +869,7 @@ loss:
     mov edx, FW_LOSS
     call model_fwd
     call model_loss
-    divsd xmm0, [c_m]
+    divsd xmm0, [ldiv]
     add rsp, 40
     ret
 
