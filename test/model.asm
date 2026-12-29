@@ -6,7 +6,7 @@
 ;  - a whole small model, fast path against naive path, and the fast path twice,
 ;    tensor by tensor. gradient accumulation, and fp8 with only E's bf16 copy
 ; bin\model long runs attention at T 2048 (24/8 heads) and a small model at
-; T 4096 with recompute instead. needs ~1.5 GB, so it isn't part of test.bat
+; T 4096 with recompute instead. ~1.5 GB of card memory, test.bat runs both
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -1088,13 +1088,9 @@ WM equ WB * WT
 section .rdata
 align 8
 c_wg8lo dq 1e-3                 ; it's ~0.05
-c_wg32  dq 0.02                 ; bf16 rounding gives ~0.004
 m_wg8   db "the fp8 matmuls ran: |g_fp8 - g_bf16| / |g_bf16| over everything is above 1e-3", 0
-m_wg32  db "bf16 activations vs f32 (naive both), |g_bf16 - g_f32| / |g_f32|", 0
-c_lref  dq 1e-4
 c_lg    dq 0.15
 c_llo   dq 1e-4
-m_lref  db "fp8_logits: gemm_mx against mm_mx for every fp8 matmul, |g - g_ref| / |g_ref|", 0
 m_le    db "fp8_logits: E's gradient vs fp8 alone, between 1e-4 and 0.15", 0
 m_ll    db "fp8_logits: the other gradients vs fp8 alone, between 1e-4 and 0.15", 0
 
@@ -1206,18 +1202,12 @@ t_fp8l:
     mov rcx, [wg6]
     call wrun
     mov dword [mdl_mxref], 0
-    mov rsi, [wg6]
-    mov rdi, [wg2]
-    xor ecx, ecx
-    mov rdx, [mdl+MD_NP]
-    call gdist
-    movsd xmm2, xmm0
-    movsd xmm1, [c_lref]
-    comisd xmm1, xmm0
-    seta cl
-    movzx ecx, cl
-    lea rdx, [m_lref]
-    call t_okf
+    mov dword [tc_each], 0
+    mov rcx, [wg6]
+    mov rdx, [wg2]
+    lea r8, [lim_acc]
+    lea r9, [s_lref]
+    call tcmp
 
     ; E's gradient on its own, and everything else: the big one would hide it
     mov rsi, [wg1]
@@ -1234,6 +1224,12 @@ t_fp8l:
     call gdist
     lea rcx, [m_ll]
     call between
+    ; between is only there to say it ran, per tensor is where a fault would show
+    mov rcx, [wg1]
+    mov rdx, [wg2]
+    lea r8, [lim_ll]
+    lea r9, [s_ll]
+    call tcmp
 
     mov dword [mdl_streams], 2
     mov ebx, 3
@@ -1480,32 +1476,12 @@ t_whole:
     call model_init
     mov rcx, [wg1]
     call wrun                   ; naive, f32
-    mov rsi, [wg2]
-    mov rdi, [wg1]
-    xorpd xmm2, xmm2
-    xorpd xmm3, xmm3
-    xor ecx, ecx
-.g32:
-    cvtss2sd xmm0, [rdi+rcx*4]
-    cvtss2sd xmm1, [rsi+rcx*4]
-    subsd xmm1, xmm0
-    mulsd xmm1, xmm1
-    addsd xmm2, xmm1
-    mulsd xmm0, xmm0
-    addsd xmm3, xmm0
-    inc rcx
-    cmp rcx, [mdl+MD_NP]
-    jb .g32
-    divsd xmm2, xmm3
-    sqrtsd xmm0, xmm2
-    movsd [rsp+40], xmm0
-    movsd xmm1, [c_wg32]
-    comisd xmm1, xmm0
-    seta cl
-    movzx ecx, cl
-    lea rdx, [m_wg32]
-    movsd xmm2, [rsp+40]
-    call t_okf
+    mov dword [tc_each], 1
+    mov rcx, [wg1]
+    mov rdx, [wg2]
+    lea r8, [lim_32]
+    lea r9, [s_32]
+    call tcmp
     add rsp, 48
     pop rdi
     pop rsi
@@ -1522,6 +1498,9 @@ align 8
 ;   fast vs naive   2.2e-3 4.0e-3 3.3e-3 4.2e-3 4.3e-3 3.8e-3 4.6e-3 1.4e-3
 ;   fp8 vs bf16     0.036  0.068  0.068  0.077  0.077  0.068  0.085  0.030
 ;   accumulation and unsplit: 4e-7 at worst, sums and add order only
+;   bf16 vs f32    3.4e-3 4.9e-3 5.1e-3 6.0e-3 5.8e-3 5.0e-3 6.0e-3 3.4e-3
+;   fp8_logits     0.034  0.059  0.049  0.059  0.048  0.055  0.063  0.030
+;   fp8_logits gemm_mx vs mm_mx: 2.4e-7 at worst, held to lim_acc
 ;        embedding  wqkv    wo      w1/w3   w2      attn norm  mlp norm  final norm
 lim_fast dq 4.5e-3,   8.0e-3, 6.6e-3, 8.4e-3, 8.6e-3, 7.6e-3,    9.3e-3,   2.8e-3
 lim_fp8  dq 0.072,    0.136,  0.137,  0.155,  0.154,  0.136,     0.170,    0.061
@@ -1531,7 +1510,12 @@ lim_uns  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6
 ; 4.2e-4, and fp8 0.029 0.067 0.066 0.070 0.070 0.070 0.075 0.010
 lim_fl   dq 3.4e-3,   6.0e-3, 5.1e-3, 6.8e-3, 7.0e-3, 6.0e-3,    7.7e-3,   8.5e-4
 lim_fl8  dq 0.058,    0.135,  0.133,  0.141,  0.141,  0.140,     0.150,    0.021
+lim_32   dq 6.8e-3,   9.8e-3, 1.0e-2, 1.2e-2, 1.2e-2, 1.0e-2,    1.2e-2,   6.8e-3
+lim_ll   dq 0.068,    0.118,  0.099,  0.119,  0.097,  0.111,     0.126,    0.061
 c_acl    dq 1e-6
+s_32     db "bf16 activations vs f32 (naive both)", 0
+s_lref   db "fp8_logits, gemm_mx vs mm_mx", 0
+s_ll     db "fp8_logits vs fp8", 0
 s_fast   db "fast vs naive", 0
 s_fp8    db "fp8 vs bf16", 0
 s_acc    db "2 micro-batches vs the sum of each alone", 0
@@ -1944,12 +1928,16 @@ opt      dq 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0      ; lr b1 b2 eps wd clip
 m_eg     db "fp8 with only E in bf16: the same gradients, bit for bit", 0
 m_ew     db "two adam16 steps in two launches: the same weights, bit for bit", 0
 m_em     db "and the same m and v", 0
+m_fw     db "two f32 adamw steps in two launches: the same weights, bit for bit", 0
+m_fm     db "and the same m", 0
+m_fv     db "and the same v", 0
 
 section .bss
 alignb 8
 eg       resq 2                 ; gradients of the first step, weights and m, v after
 ep       resq 2                 ; the second. [0] every matrix in bf16, [1] E only
 em       resq 2
+ev       resq 2                 ; only with f32 moments, adam16's v sits behind m
 escr     resq 1
 
 section .text
@@ -1998,6 +1986,19 @@ efp_run:
     mov r8, [mdl+MD_NP]
     shl r8, 2
     call gpu_down
+    cmp dword [mdl_adam16], 0
+    jne .done
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    lea rdx, [ev]
+    mov [rdx+rbx*8], rax
+    mov rcx, rax
+    mov rdx, [d_adv]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+.done:
     add rsp, 32
     pop rbx
     ret
@@ -2018,7 +2019,7 @@ t_efp8:
     push rsi
     push rdi
     sub rsp, 40
-    say "fp8 with only E's bf16 copy, adam16", 13, 10
+    say "fp8 with only E's bf16 copy, adam16 and then without", 13, 10
     mov dword [mdl_fast], 1
     mov dword [mdl_fp8], 1
     mov dword [mdl_adam16], 1
@@ -2035,9 +2036,19 @@ t_efp8:
     sameb eg, m_eg
     sameb ep, m_ew
     sameb em, m_em
+    ; the same split with f32 moments, what the chat fine-tunes run (adam16=0)
+    mov dword [mdl_adam16], 0
+    mov dword [mdl_bfall], 1
+    xor ecx, ecx
+    call efp_run
+    mov dword [mdl_bfall], 0
+    mov ecx, 1
+    call efp_run
+    sameb ep, m_fw
+    sameb em, m_fm
+    sameb ev, m_fv
     mov dword [mdl_bfall], 1
     mov dword [mdl_fp8], 0
-    mov dword [mdl_adam16], 0
     add rsp, 40
     pop rdi
     pop rsi

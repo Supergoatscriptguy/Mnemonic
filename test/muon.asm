@@ -3,7 +3,8 @@
 ; order they add). E and the norm weights go through adam as before (checked on the
 ; first step). then the first step again, bit for bit. all of it once with one layer,
 ; and once with two under fp8 keeping only E's bf16 copy (the second layer's offsets,
-; and the fp8 weight copies following muon's step)
+; and the fp8 weight copies following muon's step). and one layer with f32 moments
+; (muon=1 without adam16)
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -36,6 +37,8 @@ c_nb    dd -4.7750
 c_nc    dd 2.0315
 c_mscl  dq 0.2
 c_done  dq 1.0
+align 16
+c_abs   dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 ; (offset, rows, cols) of every muon block
 blocks  dq E,                   TD, TD          ; q
         dq E + TD*TD,           TD, TD          ; k
@@ -54,7 +57,8 @@ hw1     resd NPMAX              ; after step 1, from the gpu
 hw2     resd NPMAX              ; after step 2
 hwx     resd NPMAX              ; after, from the cpu
 hm      resd NPMAX              ; the cpu's momentum, bf16 values
-hmg     resw NDMAX - E          ; the gpu's, muon params only
+hmg     resd NDMAX - E          ; the gpu's, muon params only (bf16 or f32)
+f32m    resd 1                  ; 1 = adam16=0
 hbf     resw NPMAX
 nl      resq 1
 ndec    resq 1
@@ -98,6 +102,12 @@ start:
     mov dword [mdl_bfall], 0
     mov ecx, 2
     call run
+    say "one layer, f32 moments", 13, 10
+    mov dword [mdl_fp8], 0
+    mov dword [mdl_bfall], 1
+    mov dword [f32m], 1
+    mov ecx, 1
+    call run
     jmp t_done
 
 ; ecx = layers
@@ -134,7 +144,9 @@ run:
     mov qword [mdl+MD_T], 64
     mov qword [mdl+MD_B], 2
     mov dword [mdl_fast], 1
-    mov dword [mdl_adam16], 1
+    mov eax, [f32m]
+    xor eax, 1
+    mov [mdl_adam16], eax
     mov dword [mdl_muon], 1
     mov ecx, 2
     call model_setup
@@ -241,6 +253,8 @@ run:
     call worst_block
     close_to 0.0, 2e-2, "a second step, with momentum in it"
 
+    cmp dword [f32m], 0
+    jne .mom32
     lea rcx, [hmg]
     mov rdx, [d_adm]
     add rdx, E * 2
@@ -271,6 +285,37 @@ run:
     jb .mc
     test ebx, ebx
     check z, "muon's momentum matches the cpu"
+    jmp .momdone
+.mom32:
+    lea rcx, [hmg]
+    mov rdx, [d_adm]
+    add rdx, E * 4
+    mov r8, [ndec]
+    sub r8, E
+    shl r8, 2
+    call gpu_down
+    xorps xmm2, xmm2            ; max |diff|
+    xorps xmm3, xmm3            ; max |cpu|
+    xor ecx, ecx
+    mov rax, [ndec]
+    sub rax, E
+.mf:
+    lea rdx, [hm]
+    movss xmm1, [rdx+rcx*4+E*4]
+    lea rdx, [hmg]
+    movss xmm0, [rdx+rcx*4]
+    subss xmm0, xmm1
+    andps xmm0, [c_abs]
+    andps xmm1, [c_abs]
+    pmaxud xmm2, xmm0           ; as integers, so a nan sticks
+    pmaxud xmm3, xmm1
+    inc rcx
+    cmp rcx, rax
+    jb .mf
+    divss xmm2, xmm3
+    cvtss2sd xmm0, xmm2
+    close_to 0.0, 1e-5, "muon's f32 momentum matches the cpu (max diff / max)"
+.momdone:
 
     ; and it's deterministic
     mov rcx, [d_params]
@@ -609,6 +654,10 @@ ref_block:
     vfmadd231ss xmm0, xmm1, [c_beta]
     movaps xmm4, xmm0
     call rbf32
+    cmp dword [f32m], 0
+    je .bfm
+    movd eax, xmm4
+.bfm:
     mov [r8+rcx*4], eax
     vfmadd231ss xmm2, xmm4, [c_beta]
     lea rax, [gr]

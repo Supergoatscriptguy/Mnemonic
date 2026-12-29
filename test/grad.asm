@@ -645,6 +645,103 @@ t_adam:
 .pd:
     movapd xmm0, xmm4
     close_to 0.0, 1e-6, "adamw step with clipping matches the cpu (max abs diff)"
+
+    ; step 1 can't see beta1 or beta2: the bias correction takes them straight back
+    ; out. so a second one, with g0 backwards (same norm, so the same clip factor)
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov rsi, rax                ; g2
+    mov rcx, [mdl+MD_NP]
+    xor eax, eax
+.rev:
+    dec rcx
+    mov edx, [rbx+rcx*4]
+    mov [rsi+rax*4], edx
+    inc rax
+    test rcx, rcx
+    jnz .rev
+    mov rcx, [d_grad]
+    mov rdx, rsi
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_up
+    lea rcx, [opt]
+    mov edx, 2
+    call model_step
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov rdi, rax                ; the gpu's weights after it
+    mov rcx, rdi
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    xorpd xmm4, xmm4
+    xor ecx, ecx
+    mov rdx, [u]                ; still the weights after step 1
+.q:
+    cmp rcx, [mdl+MD_NP]
+    jae .qd
+    cvtss2sd xmm0, [rbx+rcx*4]
+    mulsd xmm0, [rsp+40]        ; g1
+    cvtss2sd xmm1, [rsi+rcx*4]
+    mulsd xmm1, [rsp+40]        ; g2
+    movsd xmm2, [c_one]
+    subsd xmm2, [opt+OP_B1]     ; 1 - b1
+    movapd xmm3, xmm0
+    mulsd xmm3, [opt+OP_B1]
+    addsd xmm3, xmm1
+    mulsd xmm3, xmm2            ; m
+    movsd xmm2, [opt+OP_B1]
+    mulsd xmm2, xmm2
+    movsd xmm5, [c_one]
+    subsd xmm5, xmm2
+    divsd xmm3, xmm5            ; mhat
+    mulsd xmm0, xmm0
+    mulsd xmm1, xmm1
+    mulsd xmm0, [opt+OP_B2]
+    addsd xmm0, xmm1
+    movsd xmm2, [c_one]
+    subsd xmm2, [opt+OP_B2]
+    mulsd xmm0, xmm2            ; v
+    movsd xmm2, [opt+OP_B2]
+    mulsd xmm2, xmm2
+    movsd xmm5, [c_one]
+    subsd xmm5, xmm2
+    divsd xmm0, xmm5
+    sqrtsd xmm0, xmm0
+    addsd xmm0, [opt+OP_EPS]
+    divsd xmm3, xmm0
+    mulsd xmm3, [opt+OP_LR]     ; the step
+    cvtss2sd xmm2, [rdx+rcx*4]
+    cmp rcx, [mdl+MD_NDEC]
+    jae .nodecay2
+    movsd xmm0, [opt+OP_LR]
+    mulsd xmm0, [opt+OP_WD]
+    mulsd xmm0, xmm2
+    subsd xmm2, xmm0
+.nodecay2:
+    subsd xmm2, xmm3
+    cvtss2sd xmm0, [rdi+rcx*4]
+    subsd xmm0, xmm2
+    movq rax, xmm0
+    btr rax, 63
+    movq xmm0, rax
+    ucomisd xmm4, xmm4
+    jp .qn
+    maxsd xmm4, xmm0
+.qn:
+    inc rcx
+    jmp .q
+.qd:
+    movapd xmm0, xmm4
+    close_to 0.0, 1e-6, "and a second step with another gradient (max abs diff)"
+    mov rcx, rsi
+    call mem_free
+    mov rcx, rdi
+    call mem_free
     add rsp, 48
     pop rdi
     pop rsi
@@ -655,7 +752,7 @@ t_adam:
 t_overfit:
     push rbx
     sub rsp, 32
-    mov ebx, 2
+    mov ebx, 3                  ; t_adam took two
 .s:
     cmp ebx, 200
     ja .done

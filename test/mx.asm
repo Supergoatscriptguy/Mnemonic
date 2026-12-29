@@ -33,6 +33,11 @@ c_tol16  dq 1e-2
 c_tolq   dq 5e-2
 f_448    dd 448.0
 f_2m9    dd 0x3b000000          ; 2^-9
+c_agrad  dd 1.0e-9              ; dy, about
+c_cgrad  dd 4.5e-8              ; and a weight gradient from it: sqrt(2048) x that
+
+section .data
+ascale   dd 1.0                 ; mkab's A, times this
 
 section .bss
 alignb 8
@@ -180,6 +185,7 @@ start:
     call t_gemm
     call t_split
     call t_bf16r
+    call t_tiny
     jmp t_done
 
 section .rdata
@@ -284,6 +290,17 @@ fill_normal:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; rcx = host f32 buffer, edx = count, xmm1 = what to multiply it by
+scale:
+    xor eax, eax
+.s:
+    vmulss xmm0, xmm1, [rcx+rax*4]
+    vmovss [rcx+rax*4], xmm0
+    inc eax
+    cmp eax, edx
+    jb .s
     ret
 
 ; rcx = a, rdx = b (host f32), r8d = count. xmm0 = max |a - b| / max |b|
@@ -1038,6 +1055,10 @@ mkab:
     mov rcx, [hx]
     mov edx, ebx
     call fill_normal
+    mov rcx, [hx]
+    mov edx, ebx
+    vmovss xmm1, [ascale]
+    call scale
     mov rcx, [hy]
     mov edx, esi
     call fill_normal
@@ -1170,6 +1191,7 @@ section .rdata
 m_q   db "mxfp8 1024^3 against the f32 product, max error over max value", 0
 m_spl db "gemm_mx 256x256x2048 split 4 ways, partials summed = mm_mx", 0
 m_b16 db "gemm_mx 256x384x512, C = R + A B^T as bf16 = mm_mx", 0
+m_tiny db "gemm_mx 384x384x2048, A ~1e-9, adding into C (R = C) = mm_mx", 0
 section .text
 
 ; ---- split k: 4 partials into d_c, added up on the cpu
@@ -1228,6 +1250,71 @@ t_split:
     call t_okf
     add rsp, 56
     pop rsi
+    pop rbx
+    ret
+
+; ---- how a weight gradient is made: dy is tiny, and it adds into what's there
+; (R = C) over a whole batch of tokens
+t_tiny:
+    push rbx
+    sub rsp, 48
+    mov eax, [c_agrad]
+    mov [ascale], eax
+    mov ecx, 384
+    mov edx, 384
+    mov r8d, 2048
+    call mkab
+    mov dword [ascale], __?float32?__(1.0)
+    mov rcx, [hc]
+    mov edx, 384 * 384
+    call fill_normal
+    mov rcx, [hc]
+    mov edx, 384 * 384
+    vmovss xmm1, [c_cgrad]
+    call scale
+    mov rcx, [d_c]
+    mov rdx, [hc]
+    mov r8d, 384 * 384 * 4
+    call gpu_up
+    mov rcx, [d_r2]
+    mov rdx, [hc]
+    mov r8d, 384 * 384 * 4
+    call gpu_up
+    mov ecx, 384
+    mov edx, 384
+    mov r8d, 2048
+    mov r9, [d_r]
+    mov rax, [d_r2]
+    mov qword [rsp+32], 0
+    call run_mm
+    mov ecx, 384
+    mov edx, 384
+    mov r8d, 2048
+    mov r9, [d_c]
+    mov rax, [d_c]
+    mov qword [rsp+32], 0
+    mov qword [rsp+40], 1
+    call run_gemm
+    mov rcx, [hc]
+    mov rdx, [d_c]
+    mov r8d, 384 * 384 * 4
+    call gpu_down
+    mov rcx, [hd]
+    mov rdx, [d_r]
+    mov r8d, 384 * 384 * 4
+    call gpu_down
+    mov rcx, [hc]
+    mov rdx, [hd]
+    mov r8d, 384 * 384
+    call cmpf
+    vmovsd xmm2, xmm0, xmm0
+    vmovsd xmm1, [c_tol]
+    vcomisd xmm1, xmm0
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_tiny]
+    call t_okf
+    add rsp, 48
     pop rbx
     ret
 

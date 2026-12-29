@@ -4,7 +4,7 @@ rem builds every test program and every tool, then runs the self-checking tests
 pushd "%~dp0"
 set BAD=0
 
-for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model rows muon infer) do (
+for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model rows muon infer ggufkeys) do (
     call .\build.bat test\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 rem the tools too, so nothing rots unnoticed
@@ -54,12 +54,19 @@ echo == gradients
 bin\grad.exe || set BAD=1
 echo == fast kernels vs naive
 bin\model.exe || set BAD=1
+echo == long rows
+bin\model.exe long || set BAD=1
 echo == head_targets
 bin\rows.exe || set BAD=1
 echo == muon
 bin\muon.exe || set BAD=1
 echo == stop and resume training
 bin\resume.exe || set BAD=1
+echo == gguf export
+rem a file left from last time mustn't pass for this one
+del scratch\restest\tiny.gguf 2>nul
+bin\gguf.exe checkpoints\restest_a\step_00000040.ckpt scratch\restest\tiny.gguf q8_0 >nul || set BAD=1
+bin\ggufkeys.exe || set BAD=1
 echo == cpu inference
 bin\infer.exe || set BAD=1
 echo == the webassembly engine vs bin\chat
