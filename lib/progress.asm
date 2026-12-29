@@ -4,6 +4,8 @@ default rel
 bits 64
 %include "lib.inc"
 
+extern GetSystemTimeAsFileTime, FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime
+
 BARW   equ 30
 NLINES equ 4                    ; the "[4A" cursor-ups below have to match
 
@@ -18,9 +20,15 @@ c_one   dq 1.0
 c_100   dq 100.0
 c_bar8  dq 240.0                ; BARW * 8, the bar has 1/8 cell steps
 c_gib   dq 9.313225746154785e-10  ; 2^-30
+days    db "Sun Mon Tue Wed Thu Fri Sat "
+months  db "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec "
 
 section .bss
 line    resb 1024
+alignb 8
+when    resq 1                  ; FILETIME the run should end at
+whenutc resw 8                  ; the same as SYSTEMTIMEs
+whenloc resw 8
 
 section .text
 
@@ -206,7 +214,53 @@ prog_draw:
     cvtsi2sd xmm1, rax
     mulsd xmm0, xmm1
     cvttsd2si rax, xmm0
+    mov [rsp+48], rax
     put fmt_hms, rax
+    ; and when that is on the clock: "done Mon Dec 28, 7:35 PM"
+    emit "   ", DIM, "done ", RST
+    lea rcx, [when]
+    call GetSystemTimeAsFileTime
+    mov rax, [rsp+48]
+    imul rax, rax, 10000000     ; filetimes count 100 ns
+    add [when], rax
+    lea rcx, [when]
+    lea rdx, [whenutc]
+    call FileTimeToSystemTime
+    xor ecx, ecx                ; our own time zone, with that day's dst
+    lea rdx, [whenutc]
+    lea r8, [whenloc]
+    call SystemTimeToTzSpecificLocalTime
+    movzx eax, word [whenloc+4] ; day of the week, 0 = sunday
+    lea rcx, [days]
+    mov eax, [rcx+rax*4]
+    mov [rdi], eax
+    movzx eax, word [whenloc+2] ; month, from 1
+    lea rcx, [months-4]
+    mov eax, [rcx+rax*4]
+    mov [rdi+4], eax
+    add rdi, 8
+    movzx eax, word [whenloc+6]
+    put fmt_dec, rax
+    emit ", "
+    movzx eax, word [whenloc+8] ; 0..23 -> 12, 1..11
+    xor edx, edx
+    mov ecx, 12
+    div ecx
+    test edx, edx
+    cmovz edx, ecx
+    put fmt_dec, rdx
+    emit ":"
+    mov rcx, rdi
+    movzx edx, word [whenloc+10]
+    mov r8d, 2
+    call fmt_dec0
+    mov rdi, rax
+    cmp word [whenloc+8], 12
+    jae .pm
+    emit " AM"
+    jmp .l4end
+.pm:
+    emit " PM"
     jmp .l4end
 .noeta:
     emit "--:--:--"
