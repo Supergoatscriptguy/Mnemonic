@@ -424,6 +424,152 @@ done:
     ret;
 }
 
+// the three below move rows around for head_targets. rows go in chunks of
+// 16, so a chunk lands on the same mma boundaries it came from. one thread per
+// element
+
+// row i of dst = row map[i/16] + i%16 of src, zeros past the nk chunks. es is the
+// element size, 2 (bf16) or 4
+.visible .entry rowpick(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pmap,
+    .param .u32 pn,
+    .param .u32 pnk,
+    .param .u32 pd,
+    .param .u32 pes)
+{
+    .reg .pred  %p, %pw;
+    .reg .b32   %r<12>;
+    .reg .b64   %rd<8>;
+    .reg .b16   %h;
+
+    mov.u32         %r1, %ctaid.x;
+    mov.u32         %r2, %ntid.x;
+    mov.u32         %r3, %tid.x;
+    mad.lo.u32      %r4, %r1, %r2, %r3;         // element
+    ld.param.u32    %r5, [pn];
+    ld.param.u32    %r6, [pd];
+    mul.lo.u32      %r7, %r5, %r6;
+    setp.ge.u32     %p, %r4, %r7;
+    @%p bra         done;
+    ld.param.u32    %r8, [pes];
+    setp.eq.u32     %pw, %r8, 4;
+    div.u32         %r7, %r4, %r6;              // i
+    rem.u32         %r9, %r4, %r6;              // c
+    mul.wide.u32    %rd1, %r4, %r8;
+    ld.param.u64    %rd2, [pdst];
+    add.u64         %rd1, %rd2, %rd1;
+    mov.b32         %r10, 0;
+    mov.b16         %h, 0;
+    shr.u32         %r11, %r7, 4;
+    ld.param.u32    %r5, [pnk];
+    setp.ge.u32     %p, %r11, %r5;
+    @%p bra         put;
+    ld.param.u64    %rd3, [pmap];
+    mul.wide.u32    %rd4, %r11, 4;
+    add.u64         %rd3, %rd3, %rd4;
+    ld.global.u32   %r11, [%rd3];
+    and.b32         %r7, %r7, 15;
+    add.u32         %r11, %r11, %r7;            // source row
+    mad.lo.u32      %r11, %r11, %r6, %r9;
+    mul.wide.u32    %rd5, %r11, %r8;
+    ld.param.u64    %rd6, [psrc];
+    add.u64         %rd5, %rd6, %rd5;
+    @%pw ld.global.b32 %r10, [%rd5];
+    @!%pw ld.global.b16 %h, [%rd5];
+put:
+    @%pw st.global.b32 [%rd1], %r10;
+    @!%pw st.global.b16 [%rd1], %h;
+done:
+    ret;
+}
+
+// the way back, for f32 rows: dst row map[i/16] + i%16 = src row i
+.visible .entry rowput(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pmap,
+    .param .u32 pnk,
+    .param .u32 pd)
+{
+    .reg .pred  %p;
+    .reg .b32   %r<12>;
+    .reg .b64   %rd<8>;
+
+    mov.u32         %r1, %ctaid.x;
+    mov.u32         %r2, %ntid.x;
+    mov.u32         %r3, %tid.x;
+    mad.lo.u32      %r4, %r1, %r2, %r3;
+    ld.param.u32    %r5, [pnk];
+    ld.param.u32    %r6, [pd];
+    shl.b32         %r7, %r5, 4;
+    mul.lo.u32      %r7, %r7, %r6;
+    setp.ge.u32     %p, %r4, %r7;
+    @%p bra         done;
+    div.u32         %r7, %r4, %r6;              // i
+    rem.u32         %r9, %r4, %r6;              // c
+    shr.u32         %r8, %r7, 4;
+    ld.param.u64    %rd1, [pmap];
+    mul.wide.u32    %rd2, %r8, 4;
+    add.u64         %rd1, %rd1, %rd2;
+    ld.global.u32   %r8, [%rd1];
+    and.b32         %r7, %r7, 15;
+    add.u32         %r8, %r8, %r7;
+    mad.lo.u32      %r8, %r8, %r6, %r9;
+    ld.param.u64    %rd3, [psrc];
+    mul.wide.u32    %rd4, %r4, 4;
+    add.u64         %rd3, %rd3, %rd4;
+    ld.global.b32   %r10, [%rd3];
+    ld.param.u64    %rd5, [pdst];
+    mul.wide.u32    %rd6, %r8, 4;
+    add.u64         %rd5, %rd5, %rd6;
+    st.global.b32   [%rd5], %r10;
+done:
+    ret;
+}
+
+// dst[map[i/16] + i%16] += src[i], for the per row losses. no row twice
+.visible .entry rowadd(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pmap,
+    .param .u32 pnk)
+{
+    .reg .pred  %p;
+    .reg .b32   %r<12>;
+    .reg .b64   %rd<8>;
+    .reg .f32   %f<3>;
+
+    mov.u32         %r1, %ctaid.x;
+    mov.u32         %r2, %ntid.x;
+    mov.u32         %r3, %tid.x;
+    mad.lo.u32      %r4, %r1, %r2, %r3;
+    ld.param.u32    %r5, [pnk];
+    shl.b32         %r5, %r5, 4;
+    setp.ge.u32     %p, %r4, %r5;
+    @%p bra         done;
+    shr.u32         %r6, %r4, 4;
+    ld.param.u64    %rd1, [pmap];
+    mul.wide.u32    %rd2, %r6, 4;
+    add.u64         %rd1, %rd1, %rd2;
+    ld.global.u32   %r6, [%rd1];
+    and.b32         %r7, %r4, 15;
+    add.u32         %r6, %r6, %r7;
+    ld.param.u64    %rd3, [psrc];
+    mul.wide.u32    %rd4, %r4, 4;
+    add.u64         %rd3, %rd3, %rd4;
+    ld.global.f32   %f1, [%rd3];
+    ld.param.u64    %rd5, [pdst];
+    mul.wide.u32    %rd6, %r6, 4;
+    add.u64         %rd5, %rd5, %rd6;
+    ld.global.f32   %f2, [%rd5];
+    add.f32         %f2, %f2, %f1;
+    st.global.f32   [%rd5], %f2;
+done:
+    ret;
+}
+
 // part 2: dw[c] += sum of the n partials for column c, in order
 .visible .entry colsum(
     .param .u64 ppart,

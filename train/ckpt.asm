@@ -3,6 +3,9 @@
 ; mid-save leaves the previous checkpoint alone. the bf16 copy isn't saved, it
 ; gets rebuilt from the weights on load. m and v are f32 in the file even when
 ; adam16 keeps them in bf16, so a run can switch either way
+; save_bg=1 does the same in two halves: the main thread only copies the three
+; arrays off the card, a second thread widens, writes, renames and prunes. it
+; must not touch the gpu or the console
 default rel
 bits 64
 %include "lib.inc"
@@ -11,6 +14,10 @@ bits 64
 %include "train/train.inc"
 
 LISTSZ equ 1 << 20
+CHUNKN equ 1 << 22              ; elements the writer widens at a time
+
+extern CreateThread, WaitForSingleObject, GetExitCodeThread, CloseHandle
+extern GetLastError, SetLastError
 
 section .rdata
 e_write db "couldn't write the checkpoint (disk full?)", 0
@@ -22,6 +29,21 @@ alignb 8
 global ck_anyctx
 ck_anyctx resd 1                ; 1 = take a checkpoint trained at another ctx
 stage   resq 1                  ; host copy of one parameter-sized array
+; the background save. all of it belongs to the writer while bg_thread is set
+bg_thread resq 1
+global ck_secs
+ck_secs   resq 1                ; f64, how long the last background save took
+bg_t0     resq 1
+bg_keep   resq 1
+bg_err    resd 1                ; the writer's GetLastError, it's per thread
+snap_p    resq 1                ; host copies, params and both moments as the card has them
+snap_m    resq 1
+snap_v    resq 1
+chunk     resq 1
+bg_hdr    resb CK_SIZE
+bg_path   resb 512
+bg_tmp    resb 512
+bg_pat    resb 512
 
 section .text
 
@@ -79,6 +101,8 @@ ck_save:
 .flush:
     mov rcx, rbx
     call file_flush
+    test eax, eax
+    jz .bad
     mov rcx, rbx
     call file_close
     mov rcx, r13
@@ -233,6 +257,332 @@ finite:
 .no:
     vzeroupper
     xor eax, eax
+    ret
+
+; rcx = header, rdx = path, r8 = temp path, r9 = pattern to prune, 5th = keep
+; (0 = all). snapshots the weights and adam's state and starts the writer. the
+; one before has to be finished (ck_wait)
+global ck_start
+ck_start:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdx
+    mov r12, r8
+    mov r13, r9
+    lea rdi, [bg_hdr]
+    mov rsi, rcx
+    mov ecx, CK_SIZE / 8
+    rep movsq
+    lea rcx, [bg_path]
+    mov rdx, rbx
+    call .str
+    lea rcx, [bg_tmp]
+    mov rdx, r12
+    call .str
+    lea rcx, [bg_pat]
+    mov rdx, r13
+    call .str
+    mov rax, [rsp+128]
+    mov [bg_keep], rax
+    call time_now
+    mov [bg_t0], rax
+    cmp qword [snap_p], 0
+    jne .have
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [snap_p], rax
+    call mbytes
+    call mem_alloc
+    mov [snap_m], rax
+    call vbytes
+    call mem_alloc
+    mov [snap_v], rax
+    mov ecx, CHUNKN * 4
+    call mem_alloc
+    mov [chunk], rax
+.have:
+    mov rcx, [snap_p]
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    call mbytes
+    mov r8, rcx
+    mov rcx, [snap_m]
+    mov rdx, [d_adm]
+    call gpu_down
+    call vbytes
+    mov r8, rcx
+    mov rcx, [snap_v]
+    mov rdx, [d_adv]
+    call gpu_down
+    xor ecx, ecx
+    xor edx, edx
+    lea r8, [writer]
+    xor r9d, r9d
+    mov qword [rsp+32], 0
+    mov qword [rsp+40], 0
+    call CreateThread
+    test rax, rax
+    jz .bad
+    mov [bg_thread], rax
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+.bad:
+    lea rcx, [e_write]
+    call fatal
+.str:                           ; rdx -> rcx
+    mov al, [rdx]
+    mov [rcx], al
+    inc rdx
+    inc rcx
+    test al, al
+    jnz .str
+    ret
+
+; rcx = bytes of adam's m, or of v, as the card has them
+mbytes:
+    mov rcx, [mdl+MD_NP]
+    jmp esize
+vbytes:
+    mov rcx, [mdl_nv]
+esize:
+    add rcx, rcx
+    cmp dword [mdl_adam16], 0
+    jne .d
+    add rcx, rcx
+.d:
+    ret
+
+; ecx = 1: wait for the writer, 0: only look. eax = 1 if a save has just
+; finished, 2 if it was refused for a nan or inf (like ck_save's 0). a failed
+; write ends the run, like the foreground save
+global ck_wait
+ck_wait:
+    sub rsp, 40
+    xor eax, eax
+    cmp qword [bg_thread], 0
+    je .out
+    xor edx, edx
+    test ecx, ecx
+    jz .w
+    mov edx, -1
+.w:
+    mov rcx, [bg_thread]
+    call WaitForSingleObject
+    test eax, eax
+    mov eax, 0
+    jnz .out                    ; still writing
+    mov rcx, [bg_thread]
+    lea rdx, [rsp+32]
+    call GetExitCodeThread
+    mov rcx, [bg_thread]
+    call CloseHandle
+    mov qword [bg_thread], 0
+    mov eax, [rsp+32]
+    test eax, eax
+    jz .bad
+.out:
+    add rsp, 40
+    ret
+.bad:
+    mov ecx, [bg_err]
+    call SetLastError           ; so fatal prints the writer's
+    lea rcx, [e_write]
+    call fatal
+
+; the second thread. eax = 1 if the checkpoint is in place, 0 if it couldn't be
+; written, 2 if something in it isn't a number
+writer:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    lea rcx, [bg_tmp]
+    call file_create
+    cmp rax, -1
+    je .fail
+    mov rbx, rax
+    mov rcx, rbx
+    lea rdx, [bg_hdr]
+    mov r8d, CK_SIZE
+    call file_write
+    test eax, eax
+    jz .shut
+    mov rcx, [snap_p]
+    mov rdx, [mdl+MD_NP]
+    xor r8d, r8d
+    call wseg
+    cmp eax, 1                  ; 2 (not a number) has to stop it too
+    jne .shut
+    mov rcx, [snap_m]
+    mov rdx, [mdl+MD_NP]
+    mov r8d, [mdl_adam16]
+    call wseg
+    cmp eax, 1
+    jne .shut
+    cmp dword [mdl_muon], 0
+    jne .muon
+    mov rcx, [snap_v]
+    mov rdx, [mdl+MD_NP]
+    mov r8d, [mdl_adam16]
+    call wseg
+    cmp eax, 1
+    jne .shut
+    jmp .flush
+.muon:                          ; E's v, zeros for the matrices, then the norms'
+    mov rsi, [mdl+MD_V]
+    imul rsi, [mdl+MD_D]
+    mov rcx, [snap_v]
+    mov rdx, rsi
+    mov r8d, [mdl_adam16]
+    call wseg
+    cmp eax, 1
+    jne .shut
+    xor ecx, ecx
+    mov rdx, [mdl+MD_NDEC]
+    sub rdx, rsi
+    xor r8d, r8d
+    call wseg
+    cmp eax, 1
+    jne .shut
+    lea rcx, [rsi+rsi]
+    cmp dword [mdl_adam16], 0
+    jne .n
+    add rcx, rcx
+.n:
+    add rcx, [snap_v]
+    mov rdx, [mdl+MD_NP]
+    sub rdx, [mdl+MD_NDEC]
+    mov r8d, [mdl_adam16]
+    call wseg
+    cmp eax, 1
+    jne .shut
+.flush:
+    mov rcx, rbx
+    call file_flush
+    test eax, eax
+    jz .shut
+    mov rcx, rbx
+    call file_close
+    lea rcx, [bg_tmp]
+    lea rdx, [bg_path]
+    call file_replace
+    test eax, eax
+    jz .fail
+    mov rdx, [bg_keep]
+    test rdx, rdx
+    jz .done
+    lea rcx, [bg_pat]
+    call ck_prune
+.done:
+    mov rcx, [bg_t0]
+    call time_since
+    movsd [ck_secs], xmm0
+    mov eax, 1
+    jmp .out
+.shut:                          ; eax = 0 or 2 from wseg
+    mov esi, eax
+    call GetLastError
+    mov [bg_err], eax
+    mov rcx, rbx
+    call file_close
+    cmp esi, 2
+    jne .lost
+    lea rcx, [bg_tmp]
+    call file_delete
+    mov eax, 2
+    jmp .out
+.fail:
+    call GetLastError
+    mov [bg_err], eax
+.lost:
+    xor eax, eax
+.out:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rbx = the file. rcx = source (0 = zeros), rdx = elements, r8d = 1 if they're
+; bf16 and go out as f32. eax = 1 if it all got written, 0 if not, 2 if there's a
+; nan or inf in it
+wseg:
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 40
+    mov rsi, rcx
+    mov r12, rdx
+    mov r13d, r8d
+.next:
+    mov eax, 1
+    test r12, r12
+    jz .out
+    mov rax, CHUNKN
+    cmp r12, rax
+    cmovb rax, r12
+    sub r12, rax
+    lea r8, [rax*4]
+    mov rdi, [chunk]
+    test rsi, rsi
+    jz .zero
+    test r13d, r13d
+    jnz .widen
+    mov rdx, rsi
+    add rsi, r8
+    jmp .put
+.widen:
+    xor ecx, ecx
+.w:
+    movzx edx, word [rsi+rcx*2]
+    shl edx, 16
+    mov [rdi+rcx*4], edx
+    inc rcx
+    cmp rcx, rax
+    jb .w
+    lea rsi, [rsi+rax*2]
+    mov rdx, rdi
+    jmp .put
+.zero:
+    mov rcx, rax
+    xor eax, eax
+    rep stosd
+    mov rdx, [chunk]
+.put:
+    mov rdi, rdx                ; finite leaves rdi alone
+    mov rcx, rdx
+    mov rdx, r8
+    shr rdx, 2
+    push r8
+    call finite
+    pop r8
+    test eax, eax
+    mov eax, 2
+    jz .out
+    mov rcx, rbx
+    mov rdx, rdi
+    call file_write
+    test eax, eax
+    jnz .next
+.out:
+    add rsp, 40
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
     ret
 
 ; rcx = path, rdx = header buffer (CK_SIZE). checks the shape, loads everything

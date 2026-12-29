@@ -2,9 +2,10 @@
 
 extern model_config, model_setup, model_init, model_cast, model_fwd, model_bwd, model_adam0
 extern model_zero, model_step, model_sort, model_loss, model_summary
-extern mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad
+extern mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_fp8l, mdl_mxref, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad
 extern d_adm, d_adv, d_logits, d_loss, d_gn
 extern k_f2bf, mm_ref_f, mm_tc_f
+extern mdl_pick, model_rows, model_rows_size
 
 ; mdl: the config plus everything derived from it. all u64
 MD_L      equ 0
@@ -66,7 +67,13 @@ MB_B      equ 40
 MB_T      equ 48
 MB_SCALE  equ 56                ; f32, 1 / targets in the whole step (the loss is a mean)
 MB_FLAGS  equ 60                ; 1 = chat: only MASKBIT tokens are targets
-MB_SIZE   equ 64
+; for FW_GRAD with mdl_pick (head_targets), all 0 otherwise
+MB_MAP    equ 64                ; device u32 per chunk of 16 rows the output head keeps: its first row
+                                ; (in pairs under fp8_logits)
+MB_CTOK   equ 72                ; device u16, the kept rows' targets, [i+1] for row i
+MB_NC     equ 80                ; rows the output head runs on, 0 = all of them
+MB_NK     equ 88                ; chunks of MAP that are real
+MB_SIZE   equ 96
 
 ; model_fwd modes
 FW_LOGITS equ 0                 ; stop at the logits
@@ -79,6 +86,7 @@ MM_TB     equ 2                 ; B stored [K][N]
 MM_BF     equ 4                 ; C is bf16
 MM_F32    equ 8                 ; A and B are f32 (mm_ref only)
 MM_X8     equ 16                ; may run in mxfp8 (with fp8=1). the other kernels ignore it
+MM_XL     equ 32                ; a logits matmul: mm_go turns it into MM_X8 with fp8_logits=1
 
 ; model_step's settings, f64
 OP_LR     equ 0

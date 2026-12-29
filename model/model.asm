@@ -7,6 +7,7 @@ bits 64
 %include "lib.inc"
 %include "gpu/cuda.inc"
 %include "model/model.inc"
+%include "tokenizer/tok.inc"
 
 extern ptx_basic, ptx_basic_end, ptx_gemm, ptx_gemm_end, ptx_ops, ptx_ops_end
 extern ptx_attn, ptx_attn_end, ptx_mx, ptx_mx_end
@@ -27,6 +28,9 @@ kn_rms     db "rmsnorm", 0
 kn_rmsb    db "rmsnorm_bwd", 0
 kn_rmsdw   db "rms_dw", 0
 kn_colsum  db "colsum", 0
+kn_rowpick db "rowpick", 0
+kn_rowput  db "rowput", 0
+kn_rowadd  db "rowadd", 0
 kn_rope    db "rope", 0
 kn_swi     db "swiglu", 0
 kn_swib    db "swiglu_bwd", 0
@@ -50,6 +54,7 @@ kn_f2bf    db "f2bf", 0
 kn_mxq     db "mxq", 0
 kn_mxqt    db "mxqt", 0
 kn_gmx     db "gemm_mx", 0
+kn_mmx     db "mm_mx", 0
 kn_mmom    db "muon_mom", 0
 kn_munit   db "muon_scale", 0
 kn_mt      db "muon_t", 0
@@ -74,9 +79,11 @@ ck_micro   db "micro", 0
 ck_rope    db "rope_base", 0
 ck_streams db "streams", 0
 ck_fp8     db "fp8", 0
+ck_fp8l    db "fp8_logits", 0
 ck_adam16  db "adam16", 0
 e_heads    db "n_head has to be a multiple of n_kv_head, and d_model of n_head", 0
 e_fp8      db "fp8=1 needs the fast kernels", 0
+e_fp8l     db "fp8_logits=1 needs fp8=1", 0
 e_muon     db "muon=1 needs bf16 activations", 0
 e_fast     db "the fast kernels need head dim 64, ctx a multiple of 64, and d_model, ffn, vocab, heads*64 and micro*ctx multiples of 128", 0
 
@@ -96,12 +103,25 @@ c_ns_c     dd 2.0315
 
 section .bss
 alignb 8
-global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad, d_adm, d_adv
-global d_logits, d_loss, d_gn, k_f2bf, mm_ref_f, mm_tc_f
+global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_fp8l, mdl_mxref, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad, d_adm, d_adv
+global d_logits, d_loss, d_gn, k_f2bf, mm_ref_f, mm_tc_f, mdl_pick
+mdl_pick   resd 1               ; 1 = room for head_targets, set before model_setup
+cur_nc     resq 1               ; its MB_NC and MB_NK
+cur_nk     resq 1
+cur_mo     resq 1               ; rows the output head sees
+cur_xo     resq 1               ; and where their activations are
+d_xnc      resq 1               ; the kept rows of the last norm
+d_dxnc     resq 1               ; and their gradient, before it's spread out again
+d_lossc    resq 1
+k_rowpick  resq 1
+k_rowput   resq 1
+k_rowadd   resq 1
 mdl        resb MD_SIZE
 mdl_fast   resd 1
 mdl_streams resd 1              ; 2 = weight gradients on a second stream in the backward
 mdl_fp8    resd 1               ; 1 = the layers' matmuls in mxfp8 (MM_X8 ones)
+mdl_fp8l   resd 1               ; 1 = the three logits matmuls too (MM_XL ones)
+mdl_mxref  resd 1               ; 1 = mm_mx instead of gemm_mx (test\model's reference)
 mdl_adam16 resd 1               ; 1 = adam's m and v in bf16
 mdl_bfall  resd 1               ; 1 = a bf16 copy of every param even with fp8 (test\model
                                 ; runs both on one setup)
@@ -143,6 +163,7 @@ mxs2       resq 4               ; and for s2
 k_mxq      resq 1
 k_mxqt     resq 1
 k_gmx      resq 1
+k_mmx      resq 1
 s2         resq 1               ; that stream
 ev_fork    resq 1               ; stream 0 up to here, for s2 to wait on
 ev_drest   resq 1               ; after the last s2 op that reads drest, dh, dxn, dqkv
@@ -281,6 +302,14 @@ rows8:
 ; the matmul whose args are in kl
 mm_go:
     sub rsp, 56                 ; C, R and the split count live at 32-48
+    ; no kernel gets to see MM_XL
+    test dword [kl+KL_ARGS+56], MM_XL
+    jz .mode
+    and dword [kl+KL_ARGS+56], ~MM_XL
+    cmp dword [mdl_fp8l], 0
+    je .mode
+    or dword [kl+KL_ARGS+56], MM_X8
+.mode:
     cmp dword [mdl_fast], 0
     jne .fast
     cmp qword [mdl+MD_ES], 4
@@ -475,6 +504,19 @@ mx_mm:
     mov eax, r15d
     and eax, MM_BF
     mov [kl+KL_ARGS+72], rax
+    ; the naive one takes the same arguments, in 16x16 blocks and never split
+    cmp dword [mdl_mxref], 0
+    je .fast
+    KF k_mmx
+    mov ecx, r13d
+    shr ecx, 4
+    mov edx, r12d
+    shr edx, 4
+    mov r8d, 16
+    mov r9d, 16
+    call launch
+    jmp .out
+.fast:
     mov ecx, r13d
     shr ecx, 7
     mov edx, r12d
@@ -579,11 +621,19 @@ qcols:
     add rsp, 40
     ret
 
-; the fp8 copies of every layer's matrices, from the f32 masters
+; the fp8 copies of every layer's matrices, from the f32 masters. and of E under
+; fp8_logits: the same table, as the output matrix
 quantw:
     push rbx
     push rsi
     sub rsp, 40
+    cmp dword [mdl_fp8l], 0
+    je .layers
+    mov rcx, [d_bf]             ; E's operand pointer, offset 0
+    mov rdx, [mdl+MD_V]
+    mov r8, [mdl+MD_D]
+    call quant1
+.layers:
     mov rsi, [lp]
     xor ebx, ebx
 .l:
@@ -699,6 +749,10 @@ model_config:
     xor edx, edx
     call cfg_int
     mov [mdl_fp8], eax
+    lea rcx, [ck_fp8l]
+    xor edx, edx
+    call cfg_int
+    mov [mdl_fp8l], eax
     lea rcx, [ck_adam16]
     xor edx, edx
     call cfg_int
@@ -766,13 +820,14 @@ fl_ops  dq kn_embed, k_embed, kn_embedb, k_embedb, kn_rms, k_rms, kn_rmsb, k_rms
         dq kn_swib, k_swib, kn_xent, k_xent, kn_adamw, k_adamw, kn_adamw16, k_adamw16
         dq kn_sumsq, k_sumsq
         dq kn_split, k_splitsum, kn_mmom, k_mmom, kn_munit, k_munit, kn_mt, k_mt
-        dq kn_max, k_max, kn_mupd, k_mupd, 0
+        dq kn_max, k_max, kn_mupd, k_mupd, kn_rowpick, k_rowpick, kn_rowput, k_rowput
+        dq kn_rowadd, k_rowadd, 0
 fl_attn dq kn_attdot, k_attdot, kn_attsm, k_attsm, kn_attmix, k_attmix
         dq kn_attds, k_attds, kn_attdkv, k_attdkv
         dq kn_ffwd, k_ffwd, kn_attnd, k_attnd, kn_fdq, k_fdq, kn_fdkv, k_fdkv, 0
 fl_gemm dq kn_mmref, mm_ref_f, kn_gemmtc, mm_tc_f, 0
 fl_basic dq kn_f2bf, k_f2bf, 0
-fl_mx   dq kn_mxq, k_mxq, kn_mxqt, k_mxqt, kn_gmx, k_gmx, 0
+fl_mx   dq kn_mxq, k_mxq, kn_mxqt, k_mxqt, kn_gmx, k_gmx, kn_mmx, k_mmx, 0
 section .text
 
 ; rcx = bytes. device memory, counted in vram
@@ -925,6 +980,13 @@ model_setup:
     lea rdx, [ptx_basic_end]
     lea r8, [fl_basic]
     call getfuncs
+    cmp dword [mdl_fp8l], 0
+    je .fp8l
+    cmp dword [mdl_fp8], 0
+    jne .fp8l
+    lea rcx, [e_fp8l]
+    call fatal
+.fp8l:
     cmp dword [mdl_fp8], 0
     je .nomx
     cmp dword [mdl_fast], 0
@@ -1108,6 +1170,19 @@ model_setup:
     lea rcx, [r12*4]
     call dalloc
     mov [d_loss], rax
+    cmp dword [mdl_pick], 0
+    je .nopick
+    mov rcx, rbx
+    imul rcx, r13
+    call dalloc
+    mov [d_xnc], rax
+    lea rcx, [rbx*4]
+    call dalloc
+    mov [d_dxnc], rax
+    lea rcx, [r12*4]
+    call dalloc
+    mov [d_lossc], rax
+.nopick:
     mov rcx, [mdl+MD_D]
     imul rcx, NCH*4
     call dalloc
@@ -1217,9 +1292,20 @@ model_setup:
     cmp rax, r15
     cmova r15, rax
     imul r15, [mdl+MD_M]
+    ; fp8_logits quantizes dlogits, a whole vocab a token, as A on both streams
+    mov r14, r15
+    cmp dword [mdl_fp8l], 0
+    je .mxa
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_M]
+    cmp rax, r14
+    cmova r14, rax
+.mxa:
     xor esi, esi
 .mxb:
     mov rcx, r15
+    test esi, 2
+    cmovz rcx, r14              ; 0, 1 and 4, 5 are A's
     test esi, 1
     jz .mxq
     shr rcx, 5
@@ -2020,6 +2106,15 @@ model_fwd:
     mov [cur_t], rcx
     imul rax, rcx
     mov [cur_m], rax
+    mov qword [cur_nc], 0
+    mov qword [cur_nk], 0
+    cmp r12d, FW_GRAD
+    jne .plain
+    mov rax, [rbx+MB_NC]
+    mov [cur_nc], rax
+    mov rax, [rbx+MB_NK]
+    mov [cur_nk], rax
+.plain:
 
     mov rsi, [lp]
     KF k_embed
@@ -2068,15 +2163,52 @@ model_fwd:
     mov r8, [rsi+LP_XN1]
     mov r9, [rsi+LP_RS1]
     call rmsnorm
-    MM [rsi+LP_XN1], [e_op], [d_logits], 0, [cur_m], [mdl+MD_V], [mdl+MD_D], 0
+    mov rax, [rsi+LP_XN1]
+    mov [cur_xo], rax
+    mov rax, [cur_m]
+    mov [cur_mo], rax
+    cmp qword [cur_nc], 0
+    je .head
+    KF k_rowpick
+    karg 0, [rsi+LP_XN1]
+    karg 1, [d_xnc]
+    karg 2, [rbx+MB_MAP]
+    karg 3, [cur_nc]
+    karg 4, [cur_nk]
+    karg 5, [mdl+MD_D]
+    karg 6, [mdl+MD_ES]
+    mov rcx, [cur_nc]
+    imul rcx, [mdl+MD_D]
+    call lin
+    mov rax, [d_xnc]
+    mov [cur_xo], rax
+    mov rax, [cur_nc]
+    mov [cur_mo], rax
+.head:
+    MM [cur_xo], [e_op], [d_logits], 0, [cur_mo], [mdl+MD_V], [mdl+MD_D], MM_XL
     cmp r12d, FW_LOGITS
     je .done
+    cmp qword [cur_nk], 0
+    je .xent
+    mov rcx, [d_lossc]
+    xor edx, edx
+    mov r8, [cur_mo]
+    CU cuMemsetD32
+.xent:
     KF k_xent
     karg 0, [d_logits]
     karg 1, [d_dlogits]
     karg 2, [rbx+MB_TOK]
     karg 3, [d_loss]
     karg 4, [cur_t]
+    cmp qword [cur_nk], 0
+    je .whole
+    karg 3, [d_lossc]
+    ; the kept targets are one long list: a T no row reaches makes xent's
+    ; target of row m plain CTOK[m + 1]
+    karg 2, [rbx+MB_CTOK]
+    karg 4, 1 << 30
+.whole:
     karg 5, [mdl+MD_V]
     kargf 6, [rbx+MB_SCALE]
     mov eax, [mdl_bf]
@@ -2088,11 +2220,21 @@ model_fwd:
     or eax, 2                   ; no gradient
 .flags:
     karg 8, rax
-    mov rcx, [cur_m]
+    mov rcx, [cur_mo]
     mov edx, 1
     mov r8d, 256
     mov r9d, 1
     call launch
+    cmp qword [cur_nk], 0
+    je .done
+    KF k_rowadd
+    karg 0, [d_lossc]
+    karg 1, [d_loss]
+    karg 2, [rbx+MB_MAP]
+    karg 3, [cur_nk]
+    mov rcx, [cur_nk]
+    shl rcx, 4
+    call lin
 .done:
     add rsp, 32
     pop r13
@@ -2126,9 +2268,34 @@ model_bwd:
     call fork
     lea rcx, [ev_dxn]
     call waitfor
-    MM [d_dlogits], [e_op], [d_dxn], 0, [cur_m], [mdl+MD_D], [mdl+MD_V], MM_TB
+    cmp qword [cur_nc], 0
+    jne .kept
+    MM [d_dlogits], [e_op], [d_dxn], 0, [cur_m], [mdl+MD_D], [mdl+MD_V], MM_TB|MM_XL
+    jmp .de
+.kept:
+    ; dx for the kept rows, then back to their places. the rest is 0, which is
+    ; what all-zero dlogits would have given
+    MM [d_dlogits], [e_op], [d_dxnc], 0, [cur_nc], [mdl+MD_D], [mdl+MD_V], MM_TB|MM_XL
+    mov rcx, [d_dxn]
+    xor edx, edx
+    mov r8, [cur_m]
+    imul r8, [mdl+MD_D]
+    CU cuMemsetD32
+    cmp qword [cur_nk], 0       ; a micro-batch with no target: an empty launch is an error
+    je .de
+    KF k_rowput
+    karg 0, [d_dxnc]
+    karg 1, [d_dxn]
+    karg 2, [rbx+MB_MAP]
+    karg 3, [cur_nk]
+    karg 4, [mdl+MD_D]
+    mov rcx, [cur_nk]
+    shl rcx, 4
+    imul rcx, [mdl+MD_D]
+    call lin
+.de:
     call on2
-    MM [d_dlogits], [rsi+LP_XN1], r12, r12, [mdl+MD_V], [mdl+MD_D], [cur_m], MM_TA|MM_TB
+    MM [d_dlogits], [cur_xo], r12, r12, [mdl+MD_V], [mdl+MD_D], [cur_mo], MM_TA|MM_TB|MM_XL
     lea rcx, [ev_end]
     call back
     call fork
@@ -2771,6 +2938,149 @@ model_sort:
     mov rax, r11
     pop r15
     pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = B*T. rax = bytes model_rows fills, rdx = where its CTOK starts (MAP is
+; at 0)
+global model_rows_size
+model_rows_size:
+    lea rax, [rcx+15]
+    shr rax, 4
+    shl rax, 2
+    add rax, 255
+    and rax, -256
+    mov rdx, rax
+    lea rax, [rcx*2+2+255]
+    and rax, -256
+    add rax, rdx
+    ret
+
+; head_targets: which rows the output head has to see. rcx = host tokens
+; [B][T+1], rdx = B, r8 = T, r9 = host out (model_rows_size). rax = MB_NC,
+; rdx = MB_NK, both 0 if that's every row
+global model_rows
+model_rows:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    mov rsi, rcx
+    mov r12, rdx                ; B
+    mov r13, r8                 ; T
+    mov rdi, r9                 ; MAP
+    mov rcx, rdx
+    imul rcx, r8
+    call model_rows_size
+    lea rbx, [rdi+rdx]          ; CTOK
+    ; chunks of 16 stay inside one sequence
+    test r13, 15
+    jnz .none
+    ; chunks with a target: row m's is token m + b + 1.
+    ; fp8_logits scales dE's rows 32 at a time, so there chunks go in pairs: both
+    ; or neither, and every block keeps the rows it had
+    xor r8d, r8d                ; chunk
+    xor r9d, r9d                ; kept
+.c:
+    mov rax, r8
+    shl rax, 4                  ; its first row
+    mov rcx, rax
+    mov rax, r12
+    imul rax, r13
+    cmp rcx, rax
+    jae .counted
+    mov r11, rcx                ; the first row to look at
+    mov r10d, 16
+    cmp dword [mdl_fp8l], 0
+    je .one
+    and r11, -32                ; T is a multiple of 64 with fp8, so same sequence
+    mov r10d, 32
+.one:
+    mov rax, r11
+    xor edx, edx
+    div r13                     ; b
+    add rax, r11
+.look:
+    inc rax
+    test word [rsi+rax*2], MASKBIT
+    jnz .has
+    dec r10d
+    jnz .look
+    jmp .cn
+.has:
+    mov [rdi+r9*4], ecx
+    inc r9
+.cn:
+    inc r8
+    jmp .c
+.counted:
+    ; up to whole matmul tiles (128 rows, any 16 for the naive one)
+    mov rax, r9
+    shl rax, 4
+    mov ecx, 15
+    cmp dword [mdl_fast], 0
+    je .up
+    mov ecx, 127
+.up:
+    add rax, rcx
+    not rcx
+    and rax, rcx
+    test rax, rax
+    jnz .some
+    mov rax, rcx                ; no targets at all: one tile of nothing
+    neg rax
+.some:
+    mov r10, r12
+    imul r10, r13
+    cmp rax, r10
+    jae .none
+    mov r11, rax                ; NC
+    ; the targets, in kept order. a chunk's losses go back where MAP says
+    mov word [rbx], 0
+    xor r8d, r8d                ; kept chunk
+.k:
+    cmp r8, r9
+    jae .pad
+    mov ecx, [rdi+r8*4]         ; its first row
+    mov rax, rcx
+    xor edx, edx
+    div r13                     ; b
+    mov r10, rax
+    add r10, rcx                ; its first token
+    mov rax, r8
+    shl rax, 4                  ; kept row
+    mov ecx, 16
+.tg:
+    mov dx, [rsi+r10*2+2]
+    mov [rbx+rax*2+2], dx
+    inc r10
+    inc rax
+    dec ecx
+    jnz .tg
+    inc r8
+    jmp .k
+.pad:
+    mov rax, r9
+    shl rax, 4
+.p:
+    cmp rax, r11
+    jae .done
+    mov word [rbx+rax*2+2], 0
+    inc rax
+    jmp .p
+.done:
+    mov rax, r11
+    mov rdx, r9
+    jmp .out
+.none:
+    xor eax, eax
+    xor edx, edx
+.out:
     pop r13
     pop r12
     pop rdi

@@ -1091,6 +1091,12 @@ c_wg8lo dq 1e-3                 ; it's ~0.05
 c_wg32  dq 0.02                 ; bf16 rounding gives ~0.004
 m_wg8   db "the fp8 matmuls ran: |g_fp8 - g_bf16| / |g_bf16| over everything is above 1e-3", 0
 m_wg32  db "bf16 activations vs f32 (naive both), |g_bf16 - g_f32| / |g_f32|", 0
+c_lref  dq 1e-4
+c_lg    dq 0.15
+c_llo   dq 1e-4
+m_lref  db "fp8_logits: gemm_mx against mm_mx for every fp8 matmul, |g - g_ref| / |g_ref|", 0
+m_le    db "fp8_logits: E's gradient vs fp8 alone, between 1e-4 and 0.15", 0
+m_ll    db "fp8_logits: the other gradients vs fp8 alone, between 1e-4 and 0.15", 0
 
 section .bss
 alignb 8
@@ -1104,6 +1110,7 @@ wmb2    resb MB_SIZE
 wg3     resq 1
 wg4     resq 1
 wg5     resq 1
+wg6     resq 1
 wm      resq 1
 
 section .text
@@ -1132,6 +1139,127 @@ wrun:
     pop rbx
     ret
 
+; rsi, rdi = gradient buffers, rcx = first param, rdx = end.
+; xmm0 = |rdi - rsi| / |rsi|
+gdist:
+    xorpd xmm2, xmm2
+    xorpd xmm3, xmm3
+.g:
+    cvtss2sd xmm0, [rsi+rcx*4]
+    cvtss2sd xmm1, [rdi+rcx*4]
+    subsd xmm1, xmm0
+    mulsd xmm1, xmm1
+    addsd xmm2, xmm1
+    mulsd xmm0, xmm0
+    addsd xmm3, xmm0
+    inc rcx
+    cmp rcx, rdx
+    jb .g
+    divsd xmm2, xmm3
+    sqrtsd xmm0, xmm2
+    ret
+
+; xmm0 = a distance, rcx = the check's name: between c_llo and c_lg
+between:
+    sub rsp, 40
+    mov rdx, rcx
+    movsd xmm2, xmm0
+    movsd xmm1, [c_lg]
+    comisd xmm1, xmm0
+    seta cl
+    comisd xmm0, [c_llo]
+    seta al
+    and cl, al
+    movzx ecx, cl
+    call t_okf
+    add rsp, 40
+    ret
+
+; fp8_logits on top of fp8
+t_fp8l:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 48
+    mov dword [mdl_fp8], 1
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    call mem_alloc
+    mov [wg6], rax
+    mov rcx, [wg1]
+    call wrun                       ; fp8 alone
+    mov dword [mdl_fp8l], 1
+    call model_cast                 ; E's fp8 copies
+    mov rcx, [wg2]
+    call wrun
+    movsd [rsp+32], xmm0
+    say "  loss fp8_logits "
+    movsd xmm0, [rsp+32]
+    mov edx, 5
+    call print_fixed
+    say 13, 10
+    movsd xmm0, [rsp+32]
+    subsd xmm0, [wloss]
+    close_to 0.0, 2e-2, "fp8_logits loss = naive loss (abs diff)"
+
+    mov dword [mdl_mxref], 1
+    mov rcx, [wg6]
+    call wrun
+    mov dword [mdl_mxref], 0
+    mov rsi, [wg6]
+    mov rdi, [wg2]
+    xor ecx, ecx
+    mov rdx, [mdl+MD_NP]
+    call gdist
+    movsd xmm2, xmm0
+    movsd xmm1, [c_lref]
+    comisd xmm1, xmm0
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_lref]
+    call t_okf
+
+    ; E's gradient on its own, and everything else: the big one would hide it
+    mov rsi, [wg1]
+    mov rdi, [wg2]
+    xor ecx, ecx
+    mov rdx, [mdl+MD_V]
+    imul rdx, [mdl+MD_D]
+    call gdist
+    lea rcx, [m_le]
+    call between
+    mov rcx, [mdl+MD_V]
+    imul rcx, [mdl+MD_D]
+    mov rdx, [mdl+MD_NP]
+    call gdist
+    lea rcx, [m_ll]
+    call between
+
+    mov dword [mdl_streams], 2
+    mov ebx, 3
+.two:
+    mov rcx, [wg6]
+    call wrun
+    mov rsi, [wg2]
+    mov rdi, [wg6]
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    repe cmpsb
+    jne .twodone
+    dec ebx
+    jnz .two
+.twodone:
+    check e, "fp8_logits on two streams, 3 runs: the same gradients, bit for bit"
+    mov dword [mdl_streams], 1
+    mov dword [mdl_fp8], 0
+    mov dword [mdl_fp8l], 0
+
+    add rsp, 48
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
 t_whole:
     push rbx
     push rsi
@@ -1151,12 +1279,14 @@ t_whole:
     mov [mdl+MD_ROPE], rax
     mov dword [mdl_fast], 1         ; so setup checks the shapes
     mov dword [mdl_fp8], 1          ; loads and sets up the fp8 side too, used at the end
+    mov dword [mdl_fp8l], 1         ; and E's fp8 copies with the bigger scratch
     mov dword [mdl_bfall], 1        ; and keeps the bf16 copies the bf16 runs need
     mov ecx, 2
     call model_setup
     mov ecx, 11
     call model_init
     mov dword [mdl_fp8], 0
+    mov dword [mdl_fp8l], 0
 
     lea rcx, [wmb]
     call wbatch
@@ -1335,6 +1465,7 @@ t_whole:
     call accum
     mov [gpu_nsm], ebx
     mov dword [mdl_streams], 1
+    call t_fp8l
     mov dword [mdl_fp8], 0
 
     ; everything above runs the norms, rope, swiglu and the loss in their bf16

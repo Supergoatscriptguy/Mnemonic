@@ -2,6 +2,8 @@
 
 extern ld_init, ld_rows, ld_val, ld_file, ld_off, ld_nfiles, ld_chat, ld_ctx, ld_hash
 extern ck_save, ck_load, ck_latest, ck_prune, ck_anyctx
+extern ck_start, ck_wait, ck_secs
+
 
 ; checkpoint file: this header, then the f32 master weights, adam m, adam v
 CK_MAGIC_V equ 'MNCKPT01'

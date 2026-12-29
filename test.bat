@@ -4,7 +4,7 @@ rem builds every test program and every tool, then runs the self-checking tests
 pushd "%~dp0"
 set BAD=0
 
-for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model muon infer) do (
+for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model rows muon infer) do (
     call .\build.bat test\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 rem the tools too, so nothing rots unnoticed
@@ -54,6 +54,8 @@ echo == gradients
 bin\grad.exe || set BAD=1
 echo == fast kernels vs naive
 bin\model.exe || set BAD=1
+echo == head_targets
+bin\rows.exe || set BAD=1
 echo == muon
 bin\muon.exe || set BAD=1
 echo == stop and resume training

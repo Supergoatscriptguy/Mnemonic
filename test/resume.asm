@@ -5,11 +5,16 @@
 ; so the rng and val loss in the checkpoint have been used by then.
 ; then all of it again with fp8=1 adam16=1: the fp8 weight copies get rebuilt on
 ; load, and the bf16 moments go through the f32 ones in the checkpoint. and again
-; with muon=1, whose momentum sits in adam's m. last, a straight run with
+; with muon=1, whose momentum sits in adam's m, and with fp8_logits=1 (an fp8 copy
+; of E the step forgot to redo would show: the resumed run rebuilds it). last, a
+; straight run with
 ; recompute=1 on two streams has to end on the same bytes as the fp8 one.
 ; then the trainer's guards: init= (the weights and nothing else), a run that
 ; turns to nan (stops, the good checkpoint stays), each part of that guard by
-; itself, a misspelled setting and a cfg line without '='
+; itself, a misspelled setting and a cfg line without '='.
+; and save_bg=1's files have to be the foreground writer's, and a stop while one is
+; still being written has to resume. "resume save_bg=1" (or any one key=value)
+; puts that on every run above too
 default rel
 bits 64
 %include "lib.inc"
@@ -61,6 +66,37 @@ pat_g    db "checkpoints\restest_g\*.ckpt", 0
 log_g    db "logs\restest_g.log", 0
 end_g    db "checkpoints\restest_g\step_00000040.ckpt", 0
 m_recomp db "recompute=1 on two streams ends on the same bytes", 0
+; save every 3 steps in the foreground and the background, then compare
+run_r    db "bin\train.exe tiny run=restest_r data=scratch\restest\*.tok save_every=3 keep=0 save_bg=0", 0
+run_s    db "bin\train.exe tiny run=restest_s data=scratch\restest\*.tok save_every=3 keep=0 save_bg=1", 0
+run_t    db "bin\train.exe tiny run=restest_t data=scratch\restest\*.tok save_every=3 keep=0 save_bg=0 adam16=1 muon=1", 0
+run_u    db "bin\train.exe tiny run=restest_u data=scratch\restest\*.tok save_every=3 keep=0 save_bg=1 adam16=1 muon=1", 0
+pat_r    db "checkpoints\restest_r\*.ckpt", 0
+pat_s    db "checkpoints\restest_s\*.ckpt", 0
+pat_t    db "checkpoints\restest_t\*.ckpt", 0
+pat_u    db "checkpoints\restest_u\*.ckpt", 0
+rr03      db "checkpoints\restest_r\step_00000003.ckpt", 0
+s03      db "checkpoints\restest_s\step_00000003.ckpt", 0
+rr24      db "checkpoints\restest_r\step_00000024.ckpt", 0
+s24      db "checkpoints\restest_s\step_00000024.ckpt", 0
+rr40      db "checkpoints\restest_r\step_00000040.ckpt", 0
+s40      db "checkpoints\restest_s\step_00000040.ckpt", 0
+t03      db "checkpoints\restest_t\step_00000003.ckpt", 0
+u03      db "checkpoints\restest_u\step_00000003.ckpt", 0
+t40      db "checkpoints\restest_t\step_00000040.ckpt", 0
+u40      db "checkpoints\restest_u\step_00000040.ckpt", 0
+; a save every step and keep=2, stopped at 23 with 22's still on its way out
+run_m1   db "bin\train.exe tiny run=restest_m data=scratch\restest\*.tok save_every=1 keep=2 save_bg=1 stop_at=23", 0
+run_m2   db "bin\train.exe tiny run=restest_m data=scratch\restest\*.tok save_every=1 keep=2 save_bg=1", 0
+pat_m    db "checkpoints\restest_m\*.ckpt", 0
+mid_m    db "checkpoints\restest_m\step_00000023.ckpt", 0
+old_m    db "checkpoints\restest_m\step_00000021.ckpt", 0
+end_m    db "checkpoints\restest_m\step_00000040.ckpt", 0
+m_bg     db "background saves are the foreground writer's files", 0
+m_mend   db "and ends on the straight run's bytes", 0
+align 8
+bgsame   dq rr03, s03, rr24, s24, rr40, s40, t03, u03, t40, u40, 0
+bgruns   dq run_r, pat_r, run_s, pat_s, run_t, pat_t, run_u, pat_u, 0
 run_h    db "bin\train.exe tiny run=restest_h data=scratch\restest\*.tok long_ctx=256 long_tokens=20480", 0
 pat_h    db "checkpoints\restest_h\*.ckpt", 0
 log_h    db "logs\restest_h.log", 0
@@ -78,6 +114,7 @@ run_n3   db "bin\train.exe tiny run=restest_n data=scratch\restest\*.tok lr=1e40
 pat_n    db "checkpoints\restest_n\*.ckpt", 0
 log_n    db "logs\restest_n.log", 0
 end_n    db "checkpoints\restest_n\step_00000005.ckpt", 0
+run_n4   db "bin\train.exe tiny run=restest_n data=scratch\restest\*.tok lr=1e40 save_every=1 keep=1 save_bg=1", 0
 good_n   db "scratch\restest\good.ckpt", 0
 s_nanmsg db "gradient norm isn't a number", 0
 s_badmsg db "state aren't numbers", 0
@@ -111,10 +148,26 @@ c_abs    dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 c_five   dd 5.0
 c_rel    dd 1.0e-5
 c_floor  dd 1.0e-30
+run_w    db "bin\train.exe tiny run=restest_w data=scratch\restest\*.tok fp8=1 adam16=1 fp8_logits=1", 0
+run_x1   db "bin\train.exe tiny run=restest_x data=scratch\restest\*.tok stop_at=23 fp8=1 adam16=1 fp8_logits=1", 0
+run_x2   db "bin\train.exe tiny run=restest_x data=scratch\restest\*.tok fp8=1 adam16=1 fp8_logits=1", 0
+pat_w    db "checkpoints\restest_w\*.ckpt", 0
+pat_x    db "checkpoints\restest_x\*.ckpt", 0
+log_w    db "logs\restest_w.log", 0
+log_x    db "logs\restest_x.log", 0
+mid_x    db "checkpoints\restest_x\step_00000023.ckpt", 0
+end_w    db "checkpoints\restest_w\step_00000040.ckpt", 0
+end_x    db "checkpoints\restest_x\step_00000040.ckpt", 0
+run_y    db "bin\train.exe tiny run=restest_y data=scratch\restest\*.tok fp8=1 adam16=1 fp8_logits=1 recompute=1 streams=2", 0
+pat_y    db "checkpoints\restest_y\*.ckpt", 0
+log_y    db "logs\restest_y.log", 0
+end_y    db "checkpoints\restest_y\step_00000040.ckpt", 0
+m_rlow   db "and with recompute=1 on two streams, the same bytes again", 0
 align 8
 ; a round: straight run, stopped run, resumed run, their checkpoint patterns and
 ; logs, the stopped run's checkpoint, and the two final ones
 set_bf   dq run_a, run_b1, run_b2, pat_a, pat_b, log_a, log_b, mid_b, end_a, end_b
+set_low  dq run_w, run_x1, run_x2, pat_w, pat_x, log_w, log_x, mid_x, end_w, end_x
 set_fp8  dq run_c, run_d1, run_d2, pat_c, pat_d, log_c, log_d, mid_d, end_c, end_d
 set_muon dq run_e, run_f1, run_f2, pat_e, pat_f, log_e, log_f, mid_f, end_e, end_f
 
@@ -124,6 +177,7 @@ si_      resb 104               ; STARTUPINFOA
 pi_      resb 24                ; PROCESS_INFORMATION
 cmd      resb 256
 code     resd 1
+extra    resq 1                 ; the key=value from our own command line
 fa       resq 1
 fb       resq 1
 sza      resq 1
@@ -137,6 +191,11 @@ global start
 start:
     sub rsp, 40
     call lib_init
+    cmp qword [argc], 2
+    jb .noextra
+    mov rax, [argv+8]
+    mov [extra], rax
+.noextra:
     call parts
     say "bf16", 13, 10
     lea rcx, [set_bf]
@@ -149,6 +208,21 @@ start:
     call round
     say "recompute=1", 13, 10
     call recomputed
+    say "fp8=1 adam16=1 fp8_logits=1", 13, 10
+    lea rcx, [set_low]
+    call round
+    lea rcx, [pat_y]
+    call wipe
+    lea rcx, [log_y]
+    call file_delete
+    lea rcx, [run_y]
+    call run
+    test eax, eax
+    check z, "straight run with recompute=1 streams=2"
+    lea rcx, [end_w]
+    lea rdx, [end_y]
+    lea r8, [m_rlow]
+    call same
     say "long_ctx=256 for the second half", 13, 10
     call phased
     say "init=", 13, 10
@@ -163,7 +237,62 @@ start:
     call loss_only
     say "a cfg line without '='", 13, 10
     call no_equals
+    say "save_bg=1", 13, 10
+    call background
     jmp t_done
+
+background:
+    push rbx
+    sub rsp, 32
+    lea rbx, [bgruns]
+.r:
+    cmp qword [rbx], 0
+    je .ran
+    mov rcx, [rbx+8]
+    call wipe
+    mov rcx, [rbx]
+    call run
+    test eax, eax
+    check z, "40 steps saving every 3"
+    add rbx, 16
+    jmp .r
+.ran:
+    lea rbx, [bgsame]
+.c:
+    cmp qword [rbx], 0
+    je .stop
+    mov rcx, [rbx]
+    mov rdx, [rbx+8]
+    lea r8, [m_bg]
+    call same
+    add rbx, 16
+    jmp .c
+.stop:
+    lea rcx, [pat_m]
+    call wipe
+    lea rcx, [run_m1]
+    call run
+    cmp eax, 2
+    check e, "stopped with a save in flight, exit 2"
+    lea rcx, [mid_m]
+    call file_exists
+    test eax, eax
+    check nz, "the last one is there"
+    lea rcx, [old_m]
+    call file_exists
+    test eax, eax
+    check z, "keep=2 pruned the older ones"
+    lea rcx, [run_m2]
+    call run
+    test eax, eax
+    check z, "resumed"
+    lea rcx, [end_a]
+    lea rdx, [end_m]
+    lea r8, [m_mend]
+    call same
+    add rsp, 32
+    pop rbx
+    ret
 
 ; the same command twice: stops with 5 where the long phase starts, then finishes
 phased:
@@ -326,6 +455,25 @@ diverging:
     call count
     cmp rax, 1
     check e, "and no other checkpoint was written (no tmp.ckpt left either)"
+    ; the background writer has its own check
+    lea rcx, [log_n]
+    call file_delete
+    lea rcx, [run_n4]
+    call run
+    cmp eax, 6
+    check e, "save_bg=1: bad weights are refused too, exit code 6"
+    lea rcx, [log_n]
+    lea rdx, [s_badmsg]
+    call logged
+    check nz, "and the log says it was the weights"
+    lea rcx, [end_n]
+    lea rdx, [good_n]
+    lea r8, [m_kept]
+    call same
+    lea rcx, [pat_n]
+    call count
+    cmp rax, 1
+    check e, "and nothing else is on disk"
     add rsp, 40
     ret
 
@@ -806,6 +954,13 @@ run:
     mov rdx, rcx
     lea rcx, [cmd]
     call fmt_str                ; CreateProcess wants a writable copy
+    cmp qword [extra], 0
+    je .plain
+    mov byte [rax], ' '
+    lea rcx, [rax+1]
+    mov rdx, [extra]
+    call fmt_str
+.plain:
     mov byte [rax], 0
     mov dword [si_], 104
     xor ecx, ecx

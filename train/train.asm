@@ -46,6 +46,8 @@ k_saveev  db "save_every", 0
 k_savemin db "save_minutes", 0
 k_keep    db "keep", 0
 k_stopat  db "stop_at", 0
+k_savebg  db "save_bg", 0
+k_headt   db "head_targets", 0
 k_data    db "data", 0
 k_val     db "val", 0
 k_run     db "run", 0
@@ -80,7 +82,7 @@ k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup",
           db "n_layer", 0, "d_model", 0, "n_head", 0, "n_kv_head", 0, "ffn", 0, "vocab", 0, "ctx", 0
           db "micro", 0, "rope_base", 0, "streams", 0, "fp8", 0, "adam16", 0, "recompute", 0
           db "muon", 0, "muon_beta", 0, "muon_scale", 0, "muon_lr", 0, "muon_nesterov", 0
-          db "muon_steps", 0, 0
+          db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, 0
 e_unknown db "error: unknown setting (in the .cfg or on the command line): ", 0
 e_bare    db "error: one preset name, everything else is key=value. not: ", 0
 s_nan     db "  stopped: the loss or the gradient norm isn't a number at step ", 0
@@ -148,6 +150,13 @@ saveev    resq 1
 savemin   resq 1
 keep      resq 1
 stopat    resq 1
+savebg    resq 1                ; 1 = checkpoints get written while training goes on
+bgstep    resq 1                ; the step the writer is busy with
+headt     resq 1                ; 1 = chat: the output head only on rows that are targets
+rowsoff   resq 1                ; model_rows' part of a micro-batch
+rowsctok  resq 1                ; and CTOK's offset in that
+mbnc      resq 2 * MAXACC       ; per micro-batch, like nus: MB_NC
+mbnk      resq 2 * MAXACC       ; MB_NK
 datapat   resq 1
 valpath   resq 1
 run       resq 1
@@ -245,6 +254,15 @@ start:
     mov edx, 1
     call cfg_int
     mov [mdl_fast], eax
+    ; before model_setup: it needs buffers of its own
+    lea rcx, [k_headt]
+    xor edx, edx
+    call cfg_int
+    mov [headt], rax
+    test rax, rax
+    setnz al
+    movzx eax, al
+    mov [mdl_pick], eax
     call model_config
     cmp dword [inlong], 0
     je .short
@@ -468,6 +486,7 @@ settings:
     cfgi savemin, k_savemin, 20
     cfgi keep, k_keep, 3
     cfgi stopat, k_stopat, 0
+    cfgi savebg, k_savebg, 0
     cfgs datapat, k_data, d_data
     cfgs valpath, k_val, d_val
     lea rcx, [k_run]
@@ -561,6 +580,14 @@ settings:
     and rcx, -256
     add rax, rcx
     mov [mbsz], rax
+    cmp dword [mdl_pick], 0
+    je .nopick
+    mov [rowsoff], rax
+    mov rcx, [mdl+MD_M]
+    call model_rows_size
+    mov [rowsctok], rdx
+    add [mbsz], rax
+.nopick:
     add rsp, 40
     ret
 .badv:
@@ -861,6 +888,10 @@ plan:
     je .adam
     say ", muon on the layers"
 .adam:
+    cmp dword [mdl_fp8l], 0
+    je .nofl
+    say ", fp8 logits"
+.nofl:
     cmp dword [mdl_fast], 0
     jne .fast
     say ", naive kernels"
@@ -880,6 +911,11 @@ plan:
     call fmt_dec
     mov rdi, rax
     emit 13, 10
+    ; checkpoints don't record this one, so the log does
+    cmp dword [mdl_fp8l], 0
+    je .lfl
+    emit "fp8_logits=1", 13, 10
+.lfl:
     mov rcx, [logh]
     lea rdx, [msg]
     mov r8, rdi
@@ -992,6 +1028,8 @@ trainloop:
     call report
     inc qword [nrep]
 .check:
+    xor ecx, ecx
+    call saved
     ; does anything need this step to be finished? r13: 1 val, 2 save, 4 stop
     xor r13d, r13d
     mov rax, [step]
@@ -1091,6 +1129,8 @@ trainloop:
     call save
     cmp dword [atswitch], 0
     je .ns
+    mov ecx, 1
+    call saved                  ; the file has to be there to copy
     call keep_short             ; pruning would drop it within the hour
 .ns:
     test r13d, 4
@@ -1104,6 +1144,8 @@ trainloop:
     call fill
     jmp .next
 .done:
+    mov ecx, 1
+    call saved
     lea rcx, [stats]
     call prog_end
     say "  finished: "
@@ -1122,6 +1164,8 @@ trainloop:
     pop rbx
     ret
 .stopped:
+    mov ecx, 1
+    call saved
     lea rcx, [stats]
     call prog_end
     say "  stopped after step "
@@ -1178,6 +1222,28 @@ fill:
     lea rdx, [nus]
     add rdx, rcx
     mov [rdx+rdi*8], rax
+    cmp dword [mdl_pick], 0
+    je .rows
+    xor eax, eax                ; plain text: every row is a target
+    xor edx, edx
+    cmp qword [ld_chat], 0
+    je .pick
+    mov rcx, rsi
+    mov rdx, [mdl+MD_B]
+    mov r8, [mdl+MD_T]
+    mov r9, rsi
+    add r9, [rowsoff]
+    call model_rows
+.pick:
+    mov rcx, rbx
+    shl rcx, 13
+    lea r8, [mbnc]
+    add r8, rcx
+    mov [r8+rdi*8], rax
+    lea r8, [mbnk]
+    add r8, rcx
+    mov [r8+rdi*8], rdx
+.rows:
     ; targets: every token, or with chat data just the MASKBIT ones (the first
     ; token of a row is never a target)
     cmp qword [ld_chat], 0
@@ -1260,6 +1326,22 @@ launch:
     add rdx, rcx
     mov rax, [rdx+rdi*8]
     mov [mb+MB_NU], rax
+    cmp dword [mdl_pick], 0
+    je .go
+    lea rdx, [mbnc]
+    add rdx, rcx
+    mov rax, [rdx+rdi*8]
+    mov [mb+MB_NC], rax
+    lea rdx, [mbnk]
+    add rdx, rcx
+    mov rax, [rdx+rdi*8]
+    mov [mb+MB_NK], rax
+    mov rax, rsi
+    add rax, [rowsoff]
+    mov [mb+MB_MAP], rax
+    add rax, [rowsctok]
+    mov [mb+MB_CTOK], rax
+.go:
     lea rcx, [mb]
     mov edx, FW_GRAD
     call model_fwd
@@ -1445,8 +1527,10 @@ diverged:
     and rsp, -16
     sub rsp, 32
     mov rbx, rdx
-    lea rdi, [msg+2048]
     mov rsi, rcx
+    mov ecx, 1
+    call saved                  ; a background save still has to land (or be refused)
+    lea rdi, [msg+2048]
 .s:
     movsb
     cmp byte [rsi], 0
@@ -1974,6 +2058,8 @@ save:
     push rsi
     push rdi
     sub rsp, 48
+    mov ecx, 1                  ; one at a time
+    call saved
     lea rdi, [hdr]
     xor eax, eax
     mov ecx, CK_SIZE / 8
@@ -2035,6 +2121,19 @@ save:
     lea rdx, [s_ckext]
     call fmt_str
     mov byte [rax], 0
+    cmp qword [savebg], 0
+    je .fg
+    mov rax, [step]
+    mov [bgstep], rax
+    mov rax, [keep]
+    mov [rsp+32], rax
+    lea rcx, [hdr]
+    lea rdx, [msg]
+    lea r8, [cktmp]
+    lea r9, [ckpat]
+    call ck_start
+    jmp .timed
+.fg:
     call time_now
     mov rbx, rax
     lea rcx, [hdr]
@@ -2071,12 +2170,51 @@ save:
     lea rcx, [msg+2048]
     mov rdx, rdi
     call note
+.timed:
     call time_now
     mov [lastsave], rax
     add rsp, 48
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; ecx = 1: wait for a background save, 0: only look. says so when one has landed
+saved:
+    push rsi
+    push rdi
+    sub rsp, 40
+    cmp qword [savebg], 0
+    je .out
+    call ck_wait
+    test eax, eax
+    jz .out
+    cmp eax, 2
+    jne .landed
+    lea rcx, [s_badw]           ; the writer found a nan, like ck_save
+    mov rdx, [bgstep]
+    call diverged
+.landed:
+    lea rdi, [msg+2048]
+    emit "  ", 27, "[90msaved step "
+    mov rcx, rdi
+    mov rdx, [bgstep]
+    call fmt_dec
+    mov rdi, rax
+    emit " ("
+    mov rcx, rdi
+    movsd xmm1, [ck_secs]
+    mov r8d, 1
+    call fmt_fixed
+    mov rdi, rax
+    emit " s, in the background)", 27, "[0m", 13, 10
+    lea rcx, [msg+2048]
+    mov rdx, rdi
+    call note
+.out:
+    add rsp, 40
+    pop rdi
+    pop rsi
     ret
 
 ; the checkpoint just saved (its path still in msg) -> <run>\before_long.ckpt, so

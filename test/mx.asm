@@ -161,6 +161,23 @@ start:
     mov r8d, 4096
     lea r9, [m_g4]
     call t_gemm
+    ; the logits matmuls' shapes with fp8_logits: the output, dx (k = the vocab)
+    ; and dE
+    mov ecx, 128
+    mov edx, 32768
+    mov r8d, 128
+    lea r9, [m_l1]
+    call t_gemm
+    mov ecx, 128
+    mov edx, 128
+    mov r8d, 32768
+    lea r9, [m_l2]
+    call t_gemm
+    mov ecx, 32768
+    mov edx, 128
+    mov r8d, 128
+    lea r9, [m_l3]
+    call t_gemm
     call t_split
     call t_bf16r
     jmp t_done
@@ -170,6 +187,9 @@ m_g1 db "gemm_mx 128x128x64 (one tile) matches mm_mx", 0
 m_g2 db "gemm_mx 256x384x256 matches mm_mx", 0
 m_g3 db "gemm_mx 1024x1024x1024 matches mm_mx", 0
 m_g4 db "gemm_mx 384x1024x4096 (long k) matches mm_mx", 0
+m_l1 db "gemm_mx 128x32768x128 (logits) matches mm_mx", 0
+m_l2 db "gemm_mx 128x128x32768 (dx) matches mm_mx", 0
+m_l3 db "gemm_mx 32768x128x128 (dE) matches mm_mx", 0
 section .text
 
 ; e4[c] = the e4m3 code c as an f32: (8+m) * 2^(e-10), or m * 2^-9 when e = 0
