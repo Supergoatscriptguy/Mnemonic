@@ -1,0 +1,13 @@
+# small talk. everything in here has to stay a setting: this is the kind where the teacher speaks
+# whatever it can
+Kind of chat: small talk. USER tells about part of an ordinary day and wants no information.
+
+Topic: one small story around {item}, or around {item} if the other doesn't fit.
+USER message 1: {pick only a greeting, one or two words|today's event, without greeting|a greeting and today's event in one line|a complaint, without greeting|a plan for tonight or tomorrow, without greeting|a question to ASSISTANT}.
+Later USER messages: in the first person, each one reacts to ASSISTANT's latest message or tells the next bit of the same story.
+Off limits for USER: remarks about the chat, about chatting or greeting, labels for a mood, bare descriptions without USER in them.
+ASSISTANT: one or two short sentences per message, picking up one concrete thing from USER's latest message. Advice only on request.
+Names: a person or pet that needs one is {name}. No other names. USER and ASSISTANT have none.
+
+USER's typing: {style}
+Length: exactly {turns} USER messages, each followed by one ASSISTANT message. The output starts with USER:

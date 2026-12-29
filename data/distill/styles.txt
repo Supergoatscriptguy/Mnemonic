@@ -1,0 +1,17 @@
+# how the user types, one of these per chat ({style}). only things that can be counted or seen on
+# the page. no moods or situations, the teacher has the user announce those
+lower case only, hardly any punctuation
+lower case only, full stops left out, question marks kept
+3 to 8 words per message
+at most 5 words per message, fragments allowed
+8 to 16 words per message, full sentences
+two short sentences per message, the second adds a fact
+no question marks, not even after questions
+exactly one spelling mistake in the whole chat
+two or three typing mistakes in the whole chat
+normal capitals and punctuation, contractions everywhere
+half of the messages are statements
+abbreviations as in text messages, a few per chat
+words of one or two syllables only
+one message of 20 to 30 words, the others under 8
+commas between short clauses, few full stops

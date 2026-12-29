@@ -1,0 +1,151 @@
+# a chat with any of these in it gets dropped. whole words, lower case, # is any number. in front:
+# < only when the assistant says it, > only when the user does. they aren't sent to the teacher,
+# so after a change count=0 is enough to sort the answers again
+# markers and the job itself
+user:
+assistant:
+detail:
+the detail
+the user
+the assistant
+the chat
+chat log
+word for word
+changed the subject
+first message
+{
+}
+# the background text
+the text
+the texts
+this text
+the passage
+this passage
+the article
+this article
+news article
+the author
+the excerpt
+the document
+this document
+the study
+this study
+a study
+one study
+recent study
+recent studies
+participants
+the report
+this report
+the booklet
+the survey
+the sources
+background text
+background texts
+provided text
+these words
+they mention
+they mentioned
+table #
+figure #
+fig. #
+chapter #
+section #
+page #
+appendix #
+exhibit #
+unit #
+lesson #
+.com
+.org
+.net
+www
+http
+https
+# a user who has something in front of them, or writes like an essay
+>what is this about
+>what's this about
+>what is it about
+>in this context
+>i see a mention
+>i see mention
+>i see names
+>i see the name
+>it says
+>the topic
+>one word
+>it mentions
+>news story
+>could you elaborate
+>can you elaborate
+>please elaborate
+>could you provide
+>please provide
+>i would like to
+>i am interested in
+>furthermore
+>moreover
+>additionally
+>thus
+>regarding
+>in regards to
+>the significance of
+>the implications of
+>;
+# an assistant with a life, or something to sell
+<my day
+<my morning
+<my weekend
+<my friend
+<my friends
+<my family
+<my house
+<my home
+<my garden
+<my own
+<my name is
+<when i was
+<i've been
+<i was just
+<i just got
+<i went
+<i saw
+<i ate
+<i grew up
+<i remember when
+<i heard
+<i usually
+<i enjoy
+<i prefer
+<shared with me
+<showed me
+<we offer
+<our team
+<our customers
+<our services
+<our products
+<our website
+<contact us
+<order now
+# the set phrases of a call centre
+<good question
+<great question
+<that is a great
+<that's a great
+<let me know if you
+<feel free to ask
+<is there anything else
+<happy to help
+<how can i help
+# other models
+ai language model
+as a language model
+lfm
+liquid ai
+i'm gemma
+i am gemma
+google deepmind
+i'm muse
+i am muse
+openai
+chatgpt

@@ -1,0 +1,3 @@
+# asked before the first chat like names.txt, for what the user's life is made of in recall.txt and
+# mix.txt. distill checks them too: up to three words, the right letter, known to our documents
+List 12 {pick small objects people own or buy|kinds of places in an ordinary town|foods and drinks|hobbies, sports and games|pieces of clothing|things found in a kitchen|household chores|things found in a garden or garage} that start with the letter {letter}. Specific ones, one to three words each, no brand names, no explanations, each one only once. Write one per line and nothing else.

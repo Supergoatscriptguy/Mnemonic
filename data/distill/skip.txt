@@ -1,0 +1,145 @@
+# a piece of a document with any of these in it isn't used as background text. whole words, lower
+# case, # is any number. they aren't sent to the teacher either, but a change makes another job of
+# every number, so it needs a new out=
+# shops and ads
+our website
+our products
+our services
+our company
+our team
+our clients
+our customers
+our practice
+our care
+our clinic
+our school
+our office
+our experts
+customers
+contact us
+call us
+call now
+email us
+visit us
+order now
+order online
+buy now
+for sale
+on sale
+add to cart
+shopping cart
+free shipping
+free quote
+free trial
+discount
+coupon
+best price
+money back
+guarantee
+guaranteed
+affordable
+sponsored
+writing service
+custom essay
+essay writing
+term paper
+# navigation and forms
+click
+sign up
+log in
+login
+subscribe
+newsletter
+register now
+download
+read more
+learn more
+next page
+previous page
+home page
+homepage
+share this
+posted by
+posted on
+leave a reply
+leave a comment
+comments
+cookies
+privacy policy
+terms of use
+terms of service
+all rights reserved
+copyright
+.com
+.org
+.net
+www
+http
+https
+isbn
+doi
+# texts about themselves, and exercises
+this article
+this post
+this blog
+this book
+this paper
+this study
+this report
+this chapter
+this lesson
+this course
+this section
+this guide
+this page
+this site
+this website
+this video
+this essay
+this map
+table #
+figure #
+fig #
+fig. #
+chapter #
+section #
+page #
+example #
+exercise #
+question #
+step #
+et al
+worksheet
+answer key
+lesson plan
+students will
+the following questions
+fill in
+true or false
+# papers and news, interviews and stories about one person
+study
+studies
+the author
+the authors
+the researchers
+participants
+respondents
+surveyed
+statistically
+said
+says
+told
+asked
+replied
+according to a
+press release
+interview
+mr
+mrs
+yesterday
+last week
+last month
+last year
+this year
+this week
+this month

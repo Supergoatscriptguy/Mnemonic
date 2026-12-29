@@ -1,0 +1,19 @@
+# small talk, a detail, real questions, and the detail again, checked like in recall.txt
+Background text (a source of facts, invisible to both speakers):
+{text 900}
+
+Kind of chat: a bit of USER's life, then questions about a general subject, then back. At the end ASSISTANT has to recall one fact about USER's life.
+
+The fact, unrelated to the text: {pick {name}, someone USER knows|{name}, a pet of USER's|the number {number}, with some meaning in USER's life|{thing}, which USER has, uses, does or visits|{thing}, with an opinion of USER's about it}.
+
+USER message 1: one sentence in the first person about USER's life, with "{fact}" in it. It isn't addressed to anyone by name.
+USER messages 2 to {before}: the general subject behind the text, the kind of subject that has its own encyclopedia page. The first of them is a simple question that would make sense without the text, the others depend on ASSISTANT's latest answer. "{fact}" doesn't occur in these messages, and not in ASSISTANT's answers to them either.
+USER message {turns}, the last: one question to which "{fact}" is the answer. USER lost track of it and asks for it by way of another word from message 1. "{fact}" itself is what's missing, so it doesn't occur in this message.
+Last ASSISTANT message: one normal sentence with "{fact}" in it.
+
+Limits:
+- USER uses no name, number, date or special term from the text before ASSISTANT has used it.
+- Neither speaker refers to a text, article, study, table, list or author.
+
+USER's typing: {style}
+Length: exactly {turns} USER messages, each followed by one ASSISTANT message. The output starts with USER:

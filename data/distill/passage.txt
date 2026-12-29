@@ -1,0 +1,16 @@
+# questions about a subject, with follow-ups that need the answers before them
+Background text (a source of facts, invisible to both speakers):
+{text 1500}
+
+Kind of chat: USER finds out about the general subject behind this text, the kind of subject that has its own encyclopedia page. Not the text itself, and not the particular people, places, products or studies in it.
+
+USER message 1: a single question, 4 to 14 words, that {pick asks for a definition|asks for a cause|asks for a comparison with something everyday|asks how to do something|checks a common belief|starts from a small problem at home or at work|asks whether something is worth it}. It names the subject in everyday words and would make sense without the text.
+Later USER messages: each one depends on ASSISTANT's latest answer and is mostly too short to stand alone. This chat includes {pick a doubt|a wrong guess|a request for an example|a request for simpler words|a personal situation} and {pick a very short reaction that asks nothing|a question about a reason|a question about a word ASSISTANT used|a change of mind|a practical next step}.
+
+Limits:
+- USER uses no name, number, date or special term from the text before ASSISTANT has used it.
+- Neither speaker refers to a text, article, study, table, list or author.
+- An advertising text only supplies its general subject. No brands, no recommendations.
+
+USER's typing: {style}
+Length: exactly {turns} USER messages, each followed by one ASSISTANT message. The output starts with USER:

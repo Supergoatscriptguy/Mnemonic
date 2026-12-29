@@ -1,0 +1,4 @@
+# asked before the first chat, many times with other letters and years. every chat that needs a
+# name gets one from these lists. distill checks them: one word, the right letter, known to our
+# documents, not a common word
+List 12 first names that start with the letter {letter}. Real given names of people born around {year}, from many different countries, women's and men's mixed, each one only once. No surnames, no nicknames, no explanations. Write one name per line and nothing else.

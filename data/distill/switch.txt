@@ -1,0 +1,19 @@
+# the user changes the subject partway
+Background text A (a source of facts, invisible to both speakers):
+{text 700}
+
+Background text B (likewise):
+{text 700}
+
+Kind of chat: two unrelated general subjects, one after the other. The first is the one behind text A, the second the one behind text B, each the kind of subject that has its own encyclopedia page. Not the texts themselves, and not the particular people, places, products or studies in them.
+
+USER messages 1 to {half}: the first subject. Message 1 is a single question of 4 to 14 words that {pick asks for a definition|asks for a cause|asks how to do something|checks a common belief|asks for a comparison with something everyday} and would make sense without the text. The others depend on ASSISTANT's latest answer.
+The next USER message: a jump to the second subject, {pick without any transition|with a transition of two or three words}, as a simple question. From there on only the second subject, no link back to the first.
+
+Limits:
+- USER uses no name, number, date or special term from a text before ASSISTANT has used it.
+- Neither speaker refers to a text, article, study, table, list or author.
+- An advertising text only supplies its general subject. No brands, no recommendations.
+
+USER's typing: {style}
+Length: exactly {turns} USER messages, each followed by one ASSISTANT message. The output starts with USER:
