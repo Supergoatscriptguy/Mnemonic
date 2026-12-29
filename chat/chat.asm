@@ -583,6 +583,10 @@ evaluate:
     call fatal
 .rows:
     mov r15, [rsi+TF_FLAGS]
+    mov rax, r15
+    and eax, TF_DISJ
+    shr eax, 1
+    mov [rsp+56], rax           ; 1 = rowpack's rows, T+1 apart
     and r15, 1                  ; chat?
     add rsi, TF_SIZE
     lea rcx, [k_rows]
@@ -591,9 +595,12 @@ evaluate:
     mov r12, rax
     ; no more rows than the file has
     mov rax, [rsi+TF_NTOK-TF_SIZE]
+    add rax, [rsp+56]
     dec rax
+    mov rcx, [eng+EN_T]
+    add rcx, [rsp+56]
     xor edx, edx
-    div qword [eng+EN_T]
+    div rcx
     cmp r12, rax
     cmova r12, rax
     xorpd xmm0, xmm0
@@ -607,8 +614,9 @@ evaluate:
     cmp rbx, r12
     jae .done
     call eng_reset
-    mov rdi, rbx
-    imul rdi, [eng+EN_T]
+    mov rdi, [eng+EN_T]
+    add rdi, [rsp+56]
+    imul rdi, rbx
     lea rdi, [rsi+rdi*2]        ; row start: T + 1 tokens from here
     xor ecx, ecx
 .t:

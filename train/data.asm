@@ -2,7 +2,8 @@
 ; back. a row is T+1 tokens (the last one is only a target) and the next row starts
 ; on that last token, so every token is a target exactly once. rows never cross
 ; files, the few tokens left at a file's end get skipped. after the last file it
-; wraps around. (file, offset) is the whole state, a checkpoint saves just that
+; wraps around. (file, offset) is the whole state, a checkpoint saves just that.
+; rowpack's files (TF_DISJ) are different: their rows share nothing, T+1 apart
 default rel
 bits 64
 %include "lib.inc"
@@ -28,6 +29,7 @@ ld_file   resq 1                ; file the next row comes from
 ld_off    resq 1                ; and its first token
 ld_chat   resq 1                ; 1 = chat files, MASKBIT marks the targets
 ld_ctx    resq 1                ; the model's ctx, packed files have to match
+disj      resq 1                ; 1 = the mapped file has TF_DISJ
 vchat     resq 1
 keepctx   resq 1
 names     resq MAXF
@@ -140,12 +142,19 @@ mapfile:
     mov rcx, [rax+TF_NTOK]
     mov [ntok], rcx
     mov rcx, [rax+TF_FLAGS]
+    mov edx, ecx
     and ecx, 1
     mov [ld_chat], rcx
-    ; chatpack'd files are blocks of one ctx, rows only line up with the same one
+    and edx, TF_DISJ
+    shr edx, 1
+    mov [disj], rdx
+    ; packed files are blocks of one ctx, rows only line up with the same one
     mov rcx, [rax+TF_BLOCK]
     test rcx, rcx
+    jnz .sized
+    test edx, edx
     jz .ok
+.sized:
     cmp rcx, [ld_ctx]
     jne .block
 .ok:
@@ -181,6 +190,16 @@ ld_rows:
     mov rcx, [ld_file]
     call use
     mov rax, [ld_off]
+    cmp qword [disj], 0
+    je .at
+    ; a resume onto a changed file list can land mid row, go on to the next one
+    add rax, r13
+    xor edx, edx
+    lea rcx, [r13+1]
+    div rcx
+    mul rcx
+    mov [ld_off], rax
+.at:
     lea rcx, [rax+r13+1]
     cmp rcx, [ntok]
     jbe .fits
@@ -222,7 +241,9 @@ ld_rows:
     lea rsi, [rsi+rax*2+TF_SIZE]
     lea rcx, [r13*2+2]
     rep movsb
-    add [ld_off], r13
+    mov rax, [disj]
+    add rax, r13
+    add [ld_off], rax
     dec r12
     jmp .row
 .done:
@@ -265,8 +286,11 @@ ld_val:
     mov [ld_ctx], rax
     mov rax, [ld_chat]
     mov [vchat], rax
-    mov rax, r12
-    imul rax, r13
+    ; rows * T, plus one for the last target, or rows * (T+1)
+    mov rax, [disj]
+    add rax, r13
+    imul rax, r12
+    sub rax, [disj]
     inc rax
     cmp rax, [ntok]
     jbe .ok
@@ -281,7 +305,9 @@ ld_val:
     mov rbx, rsi
     lea rcx, [r13*2+2]
     rep movsb
-    lea rsi, [rbx+r13*2]
+    mov rax, [disj]
+    add rax, r13
+    lea rsi, [rbx+rax*2]
     dec r12
     jmp .row
 .done:

@@ -47,6 +47,7 @@ TF_NDOCS   equ 16
 TF_VOCAB   equ 24
 TF_HASH    equ 32               ; tokenizer that made it
 TF_FLAGS   equ 40               ; 1 = chat: MASKBIT marks the targets
+TF_DISJ    equ 2                ; rowpack's: rows of TF_BLOCK+1 tokens, nothing shared
 TF_BLOCK   equ 48               ; packed by chatpack: every conversation sits inside one
                                 ; block of this many tokens (the ctx), 0 = a plain stream
 TF_SIZE    equ 64

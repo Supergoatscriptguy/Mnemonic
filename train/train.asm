@@ -6,7 +6,7 @@
 ;
 ; the gpu never waits on us: step k+1's tokens get sorted into a pinned buffer
 ; while step k runs, and step k's loss is only read back after step k+1 is queued
-; uses: gpu\cuda gpu\kernels model\model train\data train\ckpt tokenizer\tok tokenizer\pretok
+; uses: gpu\cuda gpu\kernels model\model train\data train\ckpt train\sched tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
@@ -14,6 +14,8 @@ bits 64
 %include "model/model.inc"
 %include "tokenizer/tok.inc"
 %include "train/train.inc"
+
+extern lrat, sched_cfg, sched_down, lr, minlr, warmup, total, linear
 
 extern ExitProcess, SetThreadExecutionState, GetLocalTime
 
@@ -118,9 +120,6 @@ hdr       resb CK_SIZE
 ; settings
 batch     resq 1
 ntokens   resq 1
-lr        resq 1
-minlr     resq 1
-warmup    resq 1
 seed      resq 1
 valev     resq 1
 valb      resq 1
@@ -158,7 +157,6 @@ local     resb 16               ; SYSTEMTIME
 ; derived
 accum     resq 1
 tps       resq 1                ; tokens per step
-total     resq 1                ; steps
 tokb      resq 1                ; bytes of one micro-batch's tokens
 mbsz      resq 1                ; ...plus its sorted rows
 ; loop state
@@ -421,6 +419,7 @@ settings:
     cfgf lr, k_lr, c_lr
     cfgf minlr, k_minlr, c_minlr
     cfgi warmup, k_warmup, 100
+    call sched_cfg
     cfgf opt+OP_WD, k_wd, c_wd
     cfgf opt+OP_B1, k_b1, c_b1
     cfgf opt+OP_B2, k_b2, c_b2
@@ -800,7 +799,17 @@ plan:
     say ", warmup "
     mov rcx, [warmup]
     call print_dec
+    cmp qword [linear], 0
+    jne .lin
     say ", cosine down to "
+    jmp .low
+.lin:
+    say ", flat, then linear over the last "
+    call sched_down
+    mov rcx, rax
+    call print_dec
+    say " steps down to "
+.low:
     movsd xmm0, [lr]
     mulsd xmm0, [minlr]
     mov edx, 2
@@ -1294,42 +1303,6 @@ session_limit:
 .set:
     movsd [limit], xmm0
 .done:
-    add rsp, 40
-    ret
-
-; rcx = step index. xmm0 = its learning rate: linear warmup, then cosine down to
-; min_lr * lr at the last step
-lrat:
-    sub rsp, 40
-    cmp rcx, [warmup]
-    jae .cos
-    lea rax, [rcx+1]
-    cvtsi2sd xmm0, rax
-    cvtsi2sd xmm1, qword [warmup]
-    divsd xmm0, xmm1
-    mulsd xmm0, [lr]
-    add rsp, 40
-    ret
-.cos:
-    sub rcx, [warmup]
-    cvtsi2sd xmm0, rcx
-    mov rax, [total]
-    sub rax, [warmup]
-    mov ecx, 1
-    cmp rax, rcx
-    cmovb rax, rcx
-    cvtsi2sd xmm1, rax
-    divsd xmm0, xmm1
-    minsd xmm0, [c_one]
-    mulsd xmm0, [c_pi]
-    call math_cos
-    addsd xmm0, [c_one]
-    mulsd xmm0, [c_half]        ; 1 -> 0
-    movsd xmm1, [c_one]
-    subsd xmm1, [minlr]
-    mulsd xmm0, xmm1
-    addsd xmm0, [minlr]
-    mulsd xmm0, [lr]
     add rsp, 40
     ret
 
