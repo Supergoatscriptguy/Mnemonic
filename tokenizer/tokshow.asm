@@ -22,6 +22,7 @@ usage    db 'usage: tokshow "text" | tokshow file.docs N | tokshow file.tok N  [
 e_tok    db "can't load the tokenizer (train one with bpetrain)", 0
 e_docs   db "can't open that .docs file", 0
 e_tokf   db "can't open that .tok file", 0
+e_short  db "that .tok is shorter than its header says", 0
 e_other  db "that .tok was made with a different tokenizer", 0
 e_past   db "the file has fewer than that", 0
 empty    db 0
@@ -164,6 +165,12 @@ start:
     call fatal
 .tmapped:
     mov rbx, rax
+    cmp rdx, TF_SIZE
+    jb .short
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rbx+TF_NTOK], rdx
+    ja .short                   ; or the walk below runs off the mapping
     mov rax, TF_MAGIC_V
     cmp [rbx+TF_MAGIC], rax
     je .tmagic
@@ -174,6 +181,9 @@ start:
     cmp [rbx+TF_HASH], rax
     je .thash
     lea rcx, [e_other]
+    call fatal
+.short:
+    lea rcx, [e_short]
     call fatal
 .thash:
     mov rcx, [argv+16]

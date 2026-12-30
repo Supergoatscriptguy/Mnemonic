@@ -201,7 +201,7 @@ const said = (q, max, rep) => {
   const long = arg('long', 'What is a black hole?')
   for (const [q, max, rep] of [[arg('q', 'Hi! Who are you?'), +arg('max', 60), 1], [arg('q', 'Hi! Who are you?'), +arg('max', 60), 1.05], [long, 160, 1.05]]) {
     const toks = greedy(q, max, rep), text = new TextDecoder().decode(new Uint8Array(toks.flatMap(t => [...bytes(t)])))
-    const x86 = said(q, max, rep), ok = x86.text === text && x86.n === toks.length
+    const x86 = said(q, max, rep), ok = x86.text === text + (toks.length === max ? ' ...' : '') && x86.n === toks.length
     const show = t => JSON.stringify(t.length > 100 ? t.slice(0, 100) + '...' : t)
     check(ok, `greedy, rep ${rep}: "${q}" -> ${show(text)}, ${toks.length} tokens` + (ok ? '' : `, bin\\chat: ${show(x86.text)}, ${x86.n}`))
   }

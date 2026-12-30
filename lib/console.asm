@@ -7,9 +7,10 @@ extern GetStdHandle, WriteFile, GetConsoleMode, SetConsoleMode
 extern GetConsoleOutputCP, SetConsoleOutputCP, GetLastError, ExitProcess
 extern AddVectoredExceptionHandler, GetModuleHandleA
 extern ReadConsoleW, WideCharToMultiByte, ReadFile
-extern ReadConsoleInputW, FlushConsoleInputBuffer, WaitForSingleObject
+extern ReadConsoleInputW, FlushConsoleInputBuffer, WaitForSingleObject, PeekConsoleInputW
 
 WLINE  equ 16384                ; utf-16 units of a console line (chat's buffer is 16K)
+NPEEK  equ 256                  ; input records looked through for a waiting character
 
 section .bss
 con_out  resq 1
@@ -21,12 +22,15 @@ global con_intty
 con_intty resd 1                ; stdin is a console
 global con_cut
 con_cut  resd 1                 ; the last line didn't fit and lost its end
+con_brk  resd 1                 ; the console read came back with nothing: ctrl+c
 con_in   resq 1
 global fatal_fn
 fatal_fn resq 1                 ; fn(message, error), for a program that has no console
 crashmsg resb 32
 wline    resw WLINE
 wdrop    resw 256               ; where the rest of a too long line goes
+alignb 4
+peek     resb NPEEK * 20        ; INPUT_RECORDs
 
 section .text
 
@@ -233,6 +237,7 @@ con_readline:
     push r12
     sub rsp, 72
     mov dword [con_cut], 0
+    mov dword [con_brk], 0
     mov rsi, rcx
     mov r12, rdx
     call con_stdin
@@ -249,10 +254,10 @@ con_readline:
     mov qword [rsp+32], 0
     call ReadConsoleW
     test eax, eax
-    jz .eof
+    jz .brk
     mov edi, [rsp+64]           ; utf-16 units read
     test edi, edi
-    jz .eof
+    jz .brk
     lea rax, [wline]
     cmp word [rax], 26          ; ctrl+z
     je .eof
@@ -420,6 +425,8 @@ con_readline:
 .done:
     mov rax, rbx
     jmp .out
+.brk:
+    mov dword [con_brk], 1
 .eof:
     mov rax, -1
 .out:
@@ -428,6 +435,147 @@ con_readline:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; rcx = buffer, rdx = its size. a message: a line, and on a console every line that is
+; already waiting behind it, joined with line breaks. that's what a paste is (or
+; typing ahead). piped input stays a line a message. rax as con_readline, con_cut = 1
+; if a line lost its end, 2 if that was a message of several
+global con_readmsg
+con_readmsg:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 64
+    mov rsi, rcx
+    mov rdi, rdx
+    call con_readline
+    cmp rax, -1
+    je .out
+    cmp dword [con_intty], 0
+    je .out
+    mov rbx, rax
+    mov r12d, [con_cut]
+    xor r13d, r13d              ; more than one line
+.more:
+    call con_waiting
+    test eax, eax
+    jz .done
+    mov r13d, 1
+    mov rdx, rdi
+    sub rdx, rbx
+    dec rdx                     ; room after the line break
+    cmp rdx, 4
+    jl .full
+    lea rcx, [rsi+rbx+1]
+    test rbx, rbx
+    jnz .read
+    mov rcx, rsi                ; empty lines in front don't count
+    mov rdx, rdi
+.read:
+    call con_readline
+    cmp rax, -1
+    je .end
+    or r12d, [con_cut]
+    test rbx, rbx
+    jz .first
+    mov byte [rsi+rbx], 10
+    inc rbx
+.first:
+    add rbx, rax
+    jmp .more
+.full:                          ; the rest still gets read, or it'd be messages of its own
+    lea rcx, [rsp+32]
+    mov edx, 16
+    call con_readline
+    cmp rax, -1
+    je .end
+    test rax, rax
+    setnz al
+    movzx eax, al
+    or eax, [con_cut]
+    or r12d, eax
+    jmp .more
+.end:                           ; ctrl+z sends what there is, ctrl+c leaves like at the prompt
+    cmp dword [con_brk], 0      ; (stop_flag isn't set yet, that's another thread's job)
+    je .done
+    mov rax, -1
+    jmp .out
+.done:
+    test rbx, rbx
+    jz .cut
+    cmp byte [rsi+rbx-1], 10    ; empty lines at the end don't count either
+    jne .cut
+    dec rbx
+    jmp .done
+.cut:
+    test r12d, r12d
+    jz .set
+    lea r12d, [r13+1]
+.set:
+    mov [con_cut], r12d
+    mov rax, rbx
+.out:
+    add rsp, 64
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; eax = 1 if the console's input has something of a line nobody has read. key releases
+; (the enter that ended the last line), shift and the mouse don't count, and a ctrl+z
+; waits for its own read. a left over line feed is nothing, and esc takes back what was
+; typed before it: a read for either would sit there until another enter
+global con_waiting
+con_waiting:
+    sub rsp, 40
+    mov rcx, [con_in]
+    lea rdx, [peek]
+    mov r8d, NPEEK
+    lea r9, [rsp+32]
+    call PeekConsoleInputW
+    test eax, eax
+    jz .no
+    mov ecx, [rsp+32]
+    lea rdx, [peek]
+    xor r8d, r8d                ; characters of an unfinished line
+.ev:
+    sub ecx, 1
+    jb .end
+    cmp word [rdx], 1           ; KEY_EVENT
+    jne .next
+    cmp dword [rdx+4], 0        ; going down
+    jne .ch
+    cmp word [rdx+10], 0x12     ; an alt+numpad character comes as alt goes up
+    jne .next
+.ch:
+    movzx eax, word [rdx+14]
+    test eax, eax
+    jz .next
+    cmp eax, 10
+    je .next
+    cmp eax, 13
+    je .yes
+    cmp eax, 26
+    je .end
+    cmp eax, 27
+    setne r8b
+.next:
+    add rdx, 20
+    jmp .ev
+.yes:
+    mov r8d, 1
+.end:
+    mov eax, r8d
+    jmp .out
+.no:
+    xor eax, eax
+.out:
+    add rsp, 40
     ret
 
 ; opens stdin the first time, and notes whether it's a console

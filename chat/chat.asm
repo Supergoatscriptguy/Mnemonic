@@ -6,7 +6,8 @@
 ; the conversation lives in the kv cache, so a turn only runs its new tokens. when
 ; it's full the oldest exchanges go, and the ones that stay are run again.
 ; /reset starts over, /quit (or ctrl+z) leaves, ctrl+c stops a reply (before its first
-; word it takes your message back)
+; word it takes your message back). a reply that stopped early ends in " ...". a paste
+; of several lines is one message, and a /reset or /quit in it is just text
 ; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -37,6 +38,7 @@ s_qt     db "f32", 0, 0, 0, 0, 0, "int8", 0, 0, 0, 0, "int4", 0
 e_tok    db "can't load the tokenizer", 0
 e_hash   db "the model was made with a different tokenizer", 0
 e_eval   db "can't read the eval file", 0
+e_short  db "that file is shorter than its header says", 0
 e_block  db "that file is packed in blocks of a different length than this model's context", 0
 align 8
 c_temp   dq 0.7
@@ -223,7 +225,7 @@ converse:
     say 13, 10, 27, "[1;36m> ", 27, "[0m"
     lea rcx, [line]
     mov edx, MAXLINE - 1
-    call con_readline
+    call con_readmsg
     cmp rax, -1
     je .done
     mov rbx, rax
@@ -236,12 +238,22 @@ converse:
 .typed:
     cmp dword [con_cut], 0
     je .whole
+    cmp dword [con_cut], 2
+    je .lines
     say "  (that line is over 16K bytes, its end was not read)", 13, 10
+    jmp .whole
+.lines:
+    say "  (that message is over 16K bytes, its end was not read)", 13, 10
 .whole:
     test rbx, rbx
     jz .turn
     cmp rbx, 4                  ; shorter, and the compares would see the last line's bytes
     jb .say
+    lea rdi, [line]             ; a command is the whole message, not a line of several
+    mov al, 10
+    mov rcx, rbx
+    repne scasb
+    je .say
     cmp dword [line], '/qui'
     je .done
     cmp dword [line], '/res'
@@ -270,36 +282,19 @@ converse:
     cmp rax, rbx
     cmovb rbx, rax
     inc rbx                     ; and its <|end|>
-    ; a message is capped so that its exchange is still there next turn: T less the
-    ; reply's room, T/8 for what it usually says, T/16 for the follow-up and 9 (<|bos|>,
-    ; the turn markers of both, both ends). that's 1143 tokens at 2048, 567 at 1024.
-    ; older exchanges give way to it (trim). over that the middle goes, what's asked is
-    ; usually at the start or the end. (r12 and rsi count <|user|> too)
-    mov rsi, [eng+EN_T]
-    mov rax, rsi
-    shr rax, 3
-    sub rsi, rax
-    shr rax, 1
-    sub rsi, rax
-    sub rsi, rbx
-    sub rsi, 7
-    cmp r12, rsi
-    jbe .fits
+    ; a message too long for that loses its middle (engine.asm has the rule)
+    lea rcx, [toks]
+    mov rdx, r12
+    mov r8, rbx
+    call msg_fit
+    mov r12, rax
+    test rdx, rdx
+    jz .fits
+    mov rsi, rdx
     say "  (that message is too long, "
-    mov rcx, r12
-    sub rcx, rsi
+    mov rcx, rsi
     call print_dec
     say " tokens were dropped from its middle)", 13, 10
-    mov rax, rsi
-    shr rax, 1                  ; kept from the start
-    mov rcx, rsi
-    sub rcx, rax                ; and from the end
-    lea rdx, [toks]
-    lea rdi, [rdx+rax*2]
-    sub r12, rcx
-    lea rsi, [rdx+r12*2]
-    lea r12, [rax+rcx]
-    rep movsw
 .fits:
     lea rdi, [toks]
     mov word [rdi+r12*2], TOK_END
@@ -366,7 +361,7 @@ converse:
     mov [rdx+rax*2], bx
     inc r13
     cmp r13, [maxgen]
-    jae .last
+    jae .stopped
     mov rax, [eng+EN_POS]
     add rax, 3
     cmp rax, [eng+EN_T]
@@ -380,7 +375,6 @@ converse:
 .stopped:
     mov dword [stop_flag], 0
     say " ..."
-.last:
     ; cut off: the token on the screen goes in the cache too, if <|end|> fits after it
     mov rax, [eng+EN_POS]
     add rax, 2
@@ -596,6 +590,12 @@ evaluate:
     call fatal
 .mapped:
     mov rsi, rax
+    cmp rdx, TF_SIZE
+    jb .short
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rsi+TF_NTOK], rdx
+    ja .short                   ; or the rows run off the mapping
     ; a chatpack'd file only lines up in rows of its own block, like in training
     mov rcx, [rsi+TF_BLOCK]
     test rcx, rcx
@@ -603,6 +603,9 @@ evaluate:
     cmp rcx, [eng+EN_T]
     je .rows
     lea rcx, [e_block]
+    call fatal
+.short:
+    lea rcx, [e_short]
     call fatal
 .rows:
     mov r15, [rsi+TF_FLAGS]

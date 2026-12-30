@@ -314,6 +314,44 @@ eng_load:
     mov rcx, rbx
     call fatal
 
+; a message of rdx tokens at rcx, <|user|> first, that r8 tokens of reply room come
+; after. it's capped so that its exchange is still there next turn: T less that, T/8 for
+; what a reply usually says, T/16 for the follow-up and 7 (<|bos|>, the turn markers of
+; both, both ends). that's 1143 tokens at 2048, 567 at 1024, older exchanges give way to
+; it. over that the middle goes, what's asked is usually at the start or the end.
+; rax = the tokens it has now, rdx = how many were dropped
+global msg_fit
+msg_fit:
+    push rsi
+    push rdi
+    mov rax, [eng+EN_T]
+    mov r9, rax
+    shr r9, 3
+    sub rax, r9
+    shr r9, 1
+    sub rax, r9
+    sub rax, r8
+    sub rax, 7                  ; the most it can be
+    xor r9d, r9d
+    cmp rdx, rax
+    jbe .fits
+    mov r9, rdx
+    sub r9, rax                 ; dropped
+    mov r10, rax
+    shr r10, 1                  ; kept from the start
+    lea rdi, [rcx+r10*2]
+    lea rsi, [rdi+r9*2]
+    mov rcx, rax
+    sub rcx, r10                ; and from the end
+    rep movsw
+    mov rdx, rax
+.fits:
+    mov rax, rdx
+    mov rdx, r9
+    pop rdi
+    pop rsi
+    ret
+
 ; empty the kv cache (a new conversation)
 global eng_reset
 eng_reset:
@@ -369,6 +407,7 @@ addv:
     ret
 
 ; ecx = token, rdx = where its embedding row goes, as f32
+global embed
 embed:
     push rbx
     push rsi

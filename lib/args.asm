@@ -8,6 +8,7 @@ extern GetCommandLineA, ExitProcess
 
 MAXARGS equ 1024
 MAXCFG  equ 256
+CMDMAX  equ 65536               ; as utf-8. windows itself stops at 64K bytes
 
 section .rdata
 s_crlf  db 13, 10, 0
@@ -16,13 +17,14 @@ e_noeq  db "error: no '=' on this line of the .cfg: ", 0
 section .bss
 argc    resq 1
 argv    resq MAXARGS
-cmdbuf  resb 32768
+cmdbuf  resb CMDMAX
 ncfg    resq 1
 cfg     resq MAXCFG * 2         ; key, value pointers
 
 section .text
 
-; splits the command line into argv. quotes group words, no escapes
+; splits the command line into argv. quotes group words, no escapes.
+; it's utf-8, see utf8.asm
 global args_init
 args_init:
     sub rsp, 40

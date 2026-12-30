@@ -231,7 +231,7 @@ async function native() {
   const here = lines.map(q => {
     let text = '', trimmed = false
     const r = s.send(q, { temp: 0, max }, { token: t => { text += t }, trimmed: () => { trimmed = true } })
-    return { text: text + (r.end === 'context' ? ' ...' : ''), n: r.tokens, trimmed }
+    return { text: text + (r.end !== 'done' ? ' ...' : ''), n: r.tokens, trimmed }
   })
   const out = execFileSync(root + 'bin/chat.exe', ['model=' + f32, 'temp=0', 'max=' + max, 'threads=' + threads], { cwd: root, input: lines.join('\n') + '\n' }).toString()
   const there = out.split('\x1b[1;36m> ').slice(1, lines.length + 1).map(t => ({

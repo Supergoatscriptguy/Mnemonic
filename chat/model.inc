@@ -3,7 +3,7 @@
 
 extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec, qx_step
 extern kern_pick, kern_set, kern_name, mv_run, mm_put, mm_run, exp8
-extern eng_load, eng_reset, eng_step, eng_nll, eng, eng_mx
+extern eng_load, eng_reset, eng_step, eng_nll, eng, eng_mx, msg_fit
 extern eng_feed, eng_eval, eng_batch, eng_blog
 extern eng_lanes, lane_save, lane_back, lane_step, lane_pos, lane_probs
 extern samp_pick, samp_penalize, samp_temp, samp_topp, samp_rep, samp_from, pen_from

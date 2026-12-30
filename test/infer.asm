@@ -3,8 +3,10 @@
 ;    same bits on all of them, and the exact integer math done in f64 agrees
 ;  - exp8 against the x87's exp
 ;  - tokens in passes and replies in lanes against one token at a time: the same bits
+;  - the embedding lookup of int8 and int4 tables against the format in model.inc
 ;  - the whole forward pass on the cpu (f32 weights, one token at a time through
-;    the kv cache) against the gpu's forward pass, on a small random model
+;    the kv cache) against the gpu's forward pass, on a small random model: the
+;    naive f32 kernels, and the fast bf16 ones the trainer uses
 ; uses: gpu\cuda gpu\kernels model\model chat\quant chat\kernels chat\engine
 default rel
 bits 64
@@ -14,6 +16,8 @@ bits 64
 %include "chat/model.inc"
 %include "test/check.inc"
 
+extern embed
+
 R   equ 256                     ; test matrix
 C   equ 768
 TT  equ 64                      ; the small model's context
@@ -21,6 +25,8 @@ BCTX equ 64                      ; the other small model, all on the cpu (bhead 
 BV  equ 512
 KVB equ 2 * BCTX * 128 * 4        ; bytes of k in its cache, and of v
 LSTEPS equ 10
+ED  equ 256                     ; embedding width and rows of the lookup test
+EV  equ 64
 
 section .rdata
 align 8
@@ -37,7 +43,19 @@ c_end    dq 20.0
 c_big    dq 8.0
 c_nw     dq 0.3
 c_one    dq 1.0
+; fresh weights this small hardly use attention: the scores are all near 0, so flash
+; attention's scale could be anything. t_fast turns q, k and v up first. mean |diff| over
+; mean |logit| is then 0.63% (bf16 rounding, the cpu is f32), 3.7% with the scale at
+; 0.95x, 14% at 0.8x and 49% at 0
+c_attq   dq 3.0
+c_btol   dq 0.015
+c_bltol  dq 0.001               ; loss, nats per token
+m_emb8   db "q8 embedding rows = byte * the row's scale (wrong values)", 0
+m_emb4   db "q4 embedding rows = (nibble - 8) * the group's scale (wrong values)", 0
+m_fast   db "cpu forward = gpu fast (bf16, flash), mean |diff| / mean |logit|", 0
+m_floss  db "and the loss on the same rows, |cpu - gpu| per token", 0
 tinypath db "scratch\tiny.mnm", 0
+loudpath db "scratch\tinyf.mnm", 0
 m_same8  db "q8 matvec: every dot product path gives the same bits", 0
 m_same4  db "q4 matvec: every dot product path gives the same bits", 0
 m_ref8   db "q8 matvec = the same integer math in f64 (max rel diff)", 0
@@ -98,6 +116,13 @@ brow     resd 1024
 lwho     resd 3
 lnew     resd 3
 btok     resw BCTX + 1
+etab     resb EV * ED
+escale   resd EV * ED / 32
+erow     resd ED
+ewant    resd ED
+flogits  resq 1                 ; the fast kernels' logits, 2 rows of TT
+closs    resq 1
+gloss    resq 1
 
 section .text
 
@@ -128,8 +153,10 @@ start:
     call t_matvec
     call t_exp
     call t_batch
+    call t_embed
     call gpu_init
     call t_forward
+    call t_fast
     jmp t_done
 
 ; ---- matrix x vector
@@ -1097,6 +1124,301 @@ t_exp:
     pop rbx
     ret
 
+; the int8 and int4 embedding lookup, on a table of random bytes: every code there is,
+; -8 and negative scales too. it's the engine's own routine, pointed at our table
+t_embed:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    xor ebx, ebx
+.b:
+    lea rcx, [rng]
+    call rng_next
+    shr rax, 24
+    lea rdx, [etab]
+    mov [rdx+rbx], al
+    inc ebx
+    cmp ebx, EV * ED
+    jb .b
+    xor ebx, ebx
+.s:
+    lea rcx, [rng]
+    call rng_normal
+    mulsd xmm0, [c_w]
+    cvtsd2ss xmm0, xmm0
+    lea rax, [escale]
+    movss [rax+rbx*4], xmm0
+    inc ebx
+    cmp ebx, EV * ED / 32
+    jb .s
+    mov qword [eng+EN_D], ED
+    lea rax, [etab]
+    mov [eng+EN_E+MX_Q], rax
+    lea rax, [escale]
+    mov [eng+EN_E+MX_S], rax
+    mov r12d, QT_Q8
+.type:
+    mov [eng+EN_QT], r12
+    xor r13d, r13d              ; wrong ones
+    xor ebx, ebx                ; token
+.t:
+    mov ecx, ebx
+    lea rdx, [erow]
+    call embed
+    ; what it should be, the slow way
+    xor esi, esi                ; element
+.e:
+    cmp r12d, QT_Q8
+    jne .q4
+    imul eax, ebx, ED
+    add eax, esi
+    lea rdx, [etab]
+    movsx eax, byte [rdx+rax]
+    lea rdx, [escale]
+    mov ecx, ebx                ; a scale per row
+    jmp .have
+.q4:
+    ; 16 bytes a group of 32: element j < 16 is the low half of byte j, j + 16 the high
+    imul eax, ebx, ED / 2
+    mov edx, esi
+    shr edx, 5
+    shl edx, 4
+    add eax, edx
+    mov edx, esi
+    and edx, 15
+    add eax, edx
+    lea rdx, [etab]
+    movzx eax, byte [rdx+rax]
+    test esi, 16
+    jz .lo
+    shr eax, 4
+.lo:
+    and eax, 15
+    sub eax, 8
+    imul ecx, ebx, ED / 32
+    mov edx, esi
+    shr edx, 5
+    add ecx, edx                ; a scale per group
+    lea rdx, [escale]
+.have:
+    cvtsi2ss xmm0, eax
+    mulss xmm0, [rdx+rcx*4]
+    movd eax, xmm0
+    lea rdx, [erow]
+    cmp eax, [rdx+rsi*4]
+    je .ok
+    inc r13d
+.ok:
+    inc esi
+    cmp esi, ED
+    jb .e
+    inc ebx
+    cmp ebx, EV
+    jb .t
+    xor ecx, ecx
+    test r13d, r13d
+    sete cl
+    lea rdx, [m_emb8]
+    lea rax, [m_emb4]
+    cmp r12d, QT_Q4
+    cmove rdx, rax
+    call t_ok
+    inc r12d
+    cmp r12d, QT_Q4
+    jbe .type
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; t_forward's weights with attention turned up, and two rows of tokens through the kernels
+; training runs (bf16, flash attention), against the cpu's logits and loss. a micro-batch's
+; rows are T + 1 tokens apart, the last one is only a target
+t_fast:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 64
+    mov qword [mdl+MD_B], 2     ; fast wants a multiple of 128 rows
+    mov qword [mdl+MD_NAIVE], 0
+    mov dword [mdl_fast], 1
+    mov ecx, 2
+    call model_setup
+    call louder
+    mov rcx, [d_params]
+    mov rdx, [hp]
+    add rdx, MF_SIZE
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_up
+    call model_cast
+    mov qword [mb+MB_B], 2
+    lea rcx, [mb]
+    mov edx, FW_LOGITS
+    call model_fwd
+    mov ecx, 2 * TT * 512 * 4
+    call mem_alloc
+    mov [flogits], rax
+    mov rcx, rax
+    mov rdx, [d_logits]
+    mov r8d, 2 * TT * 512 * 4
+    call gpu_down
+
+    xorpd xmm0, xmm0
+    movsd [rsp+32], xmm0        ; sum of |diff|
+    movsd [rsp+40], xmm0        ; and of |logit|
+    movsd [closs], xmm0
+    movsd [gloss], xmm0
+    xor r12d, r12d              ; position in the two rows
+.t:
+    test r12d, TT - 1
+    jnz .step
+    call eng_reset
+.step:
+    mov rbx, r12                ; rbx = where this token is in htok
+    shr rbx, 6                  ; its row, TT = 64
+    add rbx, r12
+    mov rax, [htok]
+    movzx ecx, word [rax+rbx*2]
+    mov edx, 1
+    call eng_step
+    mov rsi, [eng+EN_LOGITS]
+    mov rdi, r12
+    imul rdi, 512 * 4
+    add rdi, [flogits]
+    xor ecx, ecx
+.v:
+    cvtss2sd xmm0, [rsi+rcx*4]
+    cvtss2sd xmm1, [rdi+rcx*4]
+    subsd xmm0, xmm1
+    mov rax, 0x7fffffffffffffff
+    movq xmm2, rax
+    andpd xmm0, xmm2
+    andpd xmm1, xmm2
+    addsd xmm0, [rsp+32]
+    movsd [rsp+32], xmm0
+    addsd xmm1, [rsp+40]
+    movsd [rsp+40], xmm1
+    inc ecx
+    cmp ecx, 512
+    jb .v
+    ; the next token's loss, from either's logits
+    mov rax, [htok]
+    movzx ecx, word [rax+rbx*2+2]
+    mov r13d, ecx
+    call eng_nll
+    addsd xmm0, [closs]
+    movsd [closs], xmm0
+    mov rsi, rdi
+    mov rdi, [eng+EN_LOGITS]
+    mov ecx, 512
+    rep movsd
+    mov ecx, r13d
+    call eng_nll
+    addsd xmm0, [gloss]
+    movsd [gloss], xmm0
+    inc r12d
+    cmp r12d, 2 * TT
+    jb .t
+
+    movsd xmm2, [rsp+32]
+    divsd xmm2, [rsp+40]
+    movsd xmm1, [c_btol]
+    comisd xmm1, xmm2
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_fast]
+    call t_okf
+    movsd xmm2, [closs]
+    subsd xmm2, [gloss]
+    mov rax, 0x7fffffffffffffff
+    movq xmm1, rax
+    andpd xmm2, xmm1
+    mov eax, 2 * TT
+    cvtsi2sd xmm1, eax
+    divsd xmm2, xmm1
+    movsd xmm1, [c_bltol]
+    comisd xmm1, xmm2
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_floss]
+    call t_okf
+    add rsp, 64
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; scales every layer's qkv matrix in the host copy, and loads that into the engine
+louder:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    sub rsp, 40
+    mov rbx, [hp]
+    add rbx, MF_SIZE
+    mov rsi, [mdl+MD_V]
+    imul rsi, [mdl+MD_D]        ; past the embedding
+    mov r12, [mdl+MD_L]
+.layer:
+    mov rdi, [mdl+MD_QKV]
+    imul rdi, [mdl+MD_D]
+    add rdi, rsi
+    movsd xmm1, [c_attq]
+    cvtsd2ss xmm1, xmm1
+.q:
+    movss xmm0, [rbx+rsi*4]
+    mulss xmm0, xmm1
+    movss [rbx+rsi*4], xmm0
+    inc rsi
+    cmp rsi, rdi
+    jb .q
+    mov rax, [mdl+MD_F]
+    lea rax, [rax+rax*2]        ; both ffn matrices
+    add rax, [mdl+MD_QD]        ; and the attention's output one
+    imul rax, [mdl+MD_D]
+    add rsi, rax
+    dec r12
+    jnz .layer
+    lea rcx, [loudpath]
+    call save_tiny
+    lea rcx, [loudpath]
+    call eng_load
+    add rsp, 40
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = path. the header and params at hp
+save_tiny:
+    push rsi
+    sub rsp, 32
+    call file_create
+    mov rsi, rax
+    mov rcx, rax
+    mov rdx, [hp]
+    mov r8, [mdl+MD_NP]
+    lea r8, [r8*4+MF_SIZE]
+    call file_write
+    mov rcx, rsi
+    call file_close
+    add rsp, 32
+    pop rsi
+    ret
+
 ; norm weights 1 + 0.3 n instead of all 1, so reading the wrong one shows. on the gpu
 ; (the bf16 copies too)
 rand_norms:
@@ -1196,15 +1518,7 @@ t_forward:
     shl r8, 2
     call gpu_down
     lea rcx, [tinypath]
-    call file_create
-    mov rsi, rax
-    mov rcx, rsi
-    mov rdx, rbx
-    mov r8, [mdl+MD_NP]
-    lea r8, [r8*4+MF_SIZE]
-    call file_write
-    mov rcx, rsi
-    call file_close
+    call save_tiny
     lea rcx, [tinypath]
     call eng_load
 
@@ -1220,7 +1534,7 @@ t_forward:
     mov rdx, [htok]
     mov [rdx+rbx*2], ax
     inc ebx
-    cmp ebx, TT + 1
+    cmp ebx, 2 * (TT + 1)       ; a second row for t_fast
     jb .tk
     mov ecx, 4096
     call gpu_alloc

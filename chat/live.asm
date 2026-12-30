@@ -3,7 +3,7 @@
 ; pick chat and pickgui are both a front end to this. in order:
 ;   live_args, live_open
 ;   a message in line/linelen, live_say, live_feed, live_reply for each of them, or live_all
-;     for all of them at once (lockstep=1)
+;     for all of them at once (lockstep, the default)
 ;   live_keep, or live_none and live_reply again. live_put is for a reply from
 ;   somewhere else, live_drop gives up on the message
 ;   live_close
@@ -15,9 +15,11 @@
 ; deleted from out= by hand the numbers don't fit any more and can come twice: the last one
 ; counts then, and how it starts tells if a line is still about that reply
 ; stop_flag gets live_feed and live_reply to give up, live_undo takes the message back
-; lockstep=1 runs the replies side by side, a token each at a time: the weights come out of
+; lockstep runs the replies side by side, a token each at a time: the weights come out of
 ; ram once for all of them. every reply has random numbers of its own then, so a seed= gives
-; other replies than without it, except the first one
+; other replies than with lockstep=0, except the first one. it's on unless that's given, and
+; if there's no memory for it the replies just come one after another (lockstep=1 asked for
+; by name is an error then)
 ; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
 default rel
 bits 64
@@ -72,7 +74,7 @@ section .bss
 alignb 8
 global rng, tctx, toks, maxgen, ncand, outpath, line, linelen
 global cbuf, clen, cntok, ccut, nx, hist, nhist, srclog, helper
-global kept, written, rejected, dropped
+global kept, written, rejected, dropped, cutby
 rng      resb RNG_SIZE
 tctx     resq 1
 toks     resq 1
@@ -95,6 +97,7 @@ ccut     resd SLOTS
 ; lockstep=1: every reply on the way
 global lockstep, rdone
 lockstep resd 1
+lockasked resd 1                ; lockstep= was on the command line
 rdone    resd SLOTS             ; written to the end
 lrng     resb MAXLANE * RNG_SIZE
 lrec     resw MAXLANE * PENWIN  ; recent, each its own
@@ -116,6 +119,8 @@ outsize  resq 1                 ; after our last write to it
 existed  resd 1
 started  resd 1                 ; this conversation is in the file
 toolong  resd 1
+alignb 8
+cutby    resq 1                 ; tokens the message lost
 kept     resq 1
 written  resq 1
 rejected resq 1
@@ -150,6 +155,13 @@ live_args:
     jle .bad
     lea rcx, [k_lock]
     xor edx, edx
+    call cfg_str
+    test rax, rax
+    setnz al
+    movzx eax, al
+    mov [lockasked], eax
+    lea rcx, [k_lock]
+    mov edx, 1
     call cfg_int
     test rax, rax
     setnz al
@@ -219,8 +231,13 @@ live_open:
     xor eax, 1
     test eax, [lockstep]        ; without lockstep it can do without
     jz .lanes
+    cmp dword [lockasked], 0
+    je .alone
     lea rcx, [e_mem]
     call fatal
+.alone:
+    mov dword [lockstep], 0
+    say "  (not enough memory to write the replies side by side, one at a time then)", 13, 10
 .lanes:
 
     ; what's in out= already stays, we only add to the end
@@ -265,18 +282,7 @@ live_say:
     lea r9, [rdi+2]
     call tok_encode
     lea r12, [rax+1]
-    mov rcx, [eng+EN_T]
-    shr rcx, 1
-    cmp r12, rcx
-    jbe .fits
-    mov r12, rcx
-    mov r13d, SAY_LONG
-.fits:
-    mov [toolong], r13d
-    mov word [rdi+r12*2], TOK_END
-    mov word [rdi+r12*2+2], TOK_ASSIST
-    add r12, 2
-    ; room for them and a reply? if not, the oldest exchanges go
+    ; the room a reply gets
     mov rax, [maxgen]
     mov ebx, RESERVE
     cmp rax, rbx
@@ -286,6 +292,22 @@ live_say:
     cmp rax, rbx
     cmovb rbx, rax
     inc rbx
+    ; a long message loses its middle, like in chat
+    mov rcx, rdi
+    mov rdx, r12
+    mov r8, rbx
+    call msg_fit
+    mov r12, rax
+    mov [cutby], rdx
+    test rdx, rdx
+    jz .fits
+    mov r13d, SAY_LONG
+.fits:
+    mov [toolong], r13d
+    mov word [rdi+r12*2], TOK_END
+    mov word [rdi+r12*2+2], TOK_ASSIST
+    add r12, 2
+    ; room for them and a reply? if not, the oldest exchanges go
     add rbx, r12
     mov rax, [nhist]
     cmp rax, 1

@@ -3,7 +3,8 @@
 //   serve()   what those workers run (chat-worker.js). one drives, the rest help
 //   Session   the conversation itself. it blocks while it works, so it lives in a worker
 // the rules (template, trimming, what a stopped reply leaves behind) are chat\chat.asm's.
-// only a message that's too long goes differently: it loses its middle, not its end
+// only the cap on a long message differs: half the context here, more there. both drop
+// its middle and keep the start and the end
 
 const BOS = 32752, USER = 32753, ASSIST = 32754, END = 32756, SPECIAL0 = 32752
 const RESERVE = 512        // room kept for a reply. 95% of the training ones are shorter

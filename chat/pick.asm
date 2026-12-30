@@ -2,8 +2,10 @@
 ; the picks become fine-tuning data.
 ;   bin\pick gen model=x.mnm prompts=x.docs out=set.cand     sample the replies
 ;       [n=3] [count=500] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
-;       [lockstep=1] (all the replies to a question side by side, a lot faster. the same seed
-;       gives other replies then, only the first one stays)
+;       [lockstep=0] (the replies to a question one after another. without it they're written
+;       side by side, a lot faster, one after another only if there's no memory for that.
+;       the same seed gives other replies each way, only the first one stays. a set that's
+;       carried on keeps the way it was made)
 ;   bin\pick gen via=mnemonic:755m prompts=x.docs out=set.cand     the same, but a model
 ;       server writes the replies, many at a time
 ;       [ctx=] (the model's context, it asks the server if you don't say, up to 8192)
@@ -24,7 +26,7 @@
 ;       [which=] [again=1] (also where the pick is yours now)
 ;   bin\pick export set.cand out.txt   the picked ones, for chatdocs
 ;   bin\pick chat model=x.mnm out=file.txt           talk to it, choosing every reply
-;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=] [lockstep=1]
+;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=] [lockstep=0]
 ; gen can be stopped (ctrl+c) and run again, it carries on. a count= bigger than
 ; before adds more. the picks go in set.picks, next to set.cand.
 ; judge only does the questions without a pick and can be stopped the same way, every
@@ -121,6 +123,8 @@ c_rep    dq 1.05                ; chat's default
 section .bss
 alignb 8
 hdr      resb CH_SIZE
+lockask  resd 1                 ; lockstep= was on the command line
+lockwant resd 1                 ; and the way the set wants it, memory or not
 docs     resq 1
 cand     resq 1                 ; the whole .cand file
 candlen  resq 1
@@ -489,6 +493,7 @@ generate:
     mov [hdr+CH_SEED], rax
     mov rax, [cand_magic]
     mov [hdr+CH_MAGIC], rax
+    mov qword [hdr+CH_LOCK], 1
     jmp .set
 .old:
     mov rsi, [cand]
@@ -531,6 +536,13 @@ generate:
     cmp rax, 9
     jae .badn
     lea rcx, [k_lock]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    setnz al
+    movzx eax, al
+    mov [lockask], eax
+    lea rcx, [k_lock]
     mov rdx, [hdr+CH_LOCK]
     call cfg_int
     xor ecx, ecx
@@ -539,19 +551,27 @@ generate:
     test rax, rax
     setnz cl
     mov [lockstep], ecx
+    mov [lockwant], ecx
     test ecx, ecx
     jz .single
     mov rcx, [ncand]
     mov rdx, [maxgen]
     call eng_lanes
     test eax, eax
-    jnz .lanes
+    jz .nomem
+    imul rcx, [ncand], REPMAX
+    call mem_try
+    mov [cbuf], rax
+    test rax, rax
+    jnz .single
+.nomem:
+    cmp dword [lockask], 0
+    je .alone
     lea rcx, [e_mem]
     call die
-.lanes:
-    imul rcx, [ncand], REPMAX
-    call mem_alloc
-    mov [cbuf], rax
+.alone:
+    mov dword [lockstep], 0
+    say "  (not enough memory to write the replies side by side, one at a time then)", 13, 10
 .single:
     cmp qword [via], 0
     je .known
@@ -577,7 +597,7 @@ generate:
     mov rax, [samp_topp]
     cmp rax, [hdr+CH_TOPP]
     jne .diff
-    mov eax, [lockstep]
+    mov eax, [lockwant]
     cmp rax, [hdr+CH_LOCK]
     jne .diff
     mov rdx, [docs]
@@ -2109,7 +2129,10 @@ live:
     mov ebx, eax
     test ebx, SAY_LONG
     jz .fits
-    say "  (too long, the model only sees the start)", 13, 10
+    say "  (that message is too long, "
+    mov rcx, [cutby]
+    call print_dec
+    say " tokens were dropped from its middle)", 13, 10
 .fits:
     test ebx, SAY_FULL
     jz .feed

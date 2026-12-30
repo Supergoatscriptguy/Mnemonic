@@ -1,4 +1,4 @@
-; file helpers. paths are plain ascii, handles come back as -1 on failure
+; file helpers. paths are utf-8 (utf8.asm), handles come back as -1 on failure
 default rel
 bits 64
 %include "lib.inc"

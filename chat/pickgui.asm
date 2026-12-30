@@ -2,7 +2,8 @@
 ; key or a click keeps the best one, and what you keep goes in out= right away.
 ;   bin\pickgui [model=models\mnemonic-755m-q8.mnm] [out=datasets\chat\picks.txt]
 ;       [n=3] [max=300] [temp=0.8] [top_p=0.9] [seed=] [threads=]
-;       [lockstep=1] (all the replies grow at once, together they're there a lot sooner)
+;       [lockstep=0] (the replies come one after another. without it they all grow at once and
+;       are there a lot sooner together, if there's memory for that)
 ;       [helper=huihui_ai/gemma-4-abliterated:12b] [helper_port=11434] [helper_gpu=1]
 ;       [questions=datasets\chat\questions.docs]
 ;   bin\pickgui script=x.txt ...       nothing on the screen, see "script=" at the end
@@ -227,6 +228,7 @@ toastln  resq TOASTLN
 toastnl  resd 1
 toastn   resd 1                 ; units, 0 = nothing
 toast    resw 1024
+cutnote  resw 128
 t_round  resq 1                 ; when the first reply of this round started
 t_spot   resq 1                 ; when the button next to the message box changed
 spot     resd 1                 ; S_GEN or S_PICK have their own, 0 = the arrow
@@ -2565,7 +2567,10 @@ helped:
     call time_now
     mov [t_round], rax
     call redo
+    mov edi, [jobid]
     call whens
+    cmp edi, [jobid]            ; a script's command can be done with it already
+    jne .out
     cmp rbx, [ncand]
     jb .out
     call let_go
@@ -2770,7 +2775,7 @@ own:
 ; ecx = what live_say said. the notes go above the message
 said:
     push rbx
-    push rsi
+    push rdi
     sub rsp, 40
     mov ebx, ecx
     test ebx, SAY_FULL
@@ -2783,11 +2788,17 @@ said:
 .long:
     test ebx, SAY_LONG
     jz .out
-    wstr rdx, "That's too long for the context, the model only sees the start of it. It won't be saved."
+    lea rdi, [cutnote]
+    wput "That message is too long, "
+    mov rdx, [cutby]
+    call wdec
+    wput " tokens were dropped from its middle. It won't be saved."
+    mov word [rdi], 0
+    lea rdx, [cutnote]
     call .note
 .out:
     add rsp, 40
-    pop rsi
+    pop rdi
     pop rbx
     ret
 .note:
