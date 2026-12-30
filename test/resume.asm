@@ -17,7 +17,10 @@
 ; puts that on every run above too.
 ; then what the trainer refuses (settings that can't work, a val file that's also
 ; training data however it's spelled, another tokenizer, muon on adam's state),
-; and a micro-batch without a single chat target, which has to change nothing
+; and a micro-batch without a single chat target, which has to change nothing.
+; also: gen= goes by tok= and not the data, a data set has to be one tokenizer's
+; and val= has to be from the same one (a file with no hash is tokenizer.bin's),
+; and a run that stops says which checkpoint is the last good one
 default rel
 bits 64
 %include "lib.inc"
@@ -176,6 +179,79 @@ m_b2     db "adam16=1 beta2=0.999 is refused", 0
 m_b2b    db "so is 0.997", 0
 m_b2ok   db "0.996 runs", 0
 m_b2f32  db "and 0.999 without adam16", 0
+r_b1     db J, "adam16=1 beta1=0.999 stop_at=1", 0
+r_b1ok   db J, "adam16=1 beta1=0.996 stop_at=1", 0
+r_b1f32  db J, "beta1=0.999 stop_at=1", 0
+r_mb     db J, "adam16=1 muon=1 muon_beta=0.999 stop_at=1", 0
+r_mbok   db J, "adam16=1 muon=1 muon_beta=0.996 stop_at=1", 0
+r_mbf32  db J, "muon=1 muon_beta=0.999 stop_at=1", 0
+r_mboff  db J, "adam16=1 muon_beta=0.999 stop_at=1", 0
+m_b1     db "adam16=1 beta1=0.999 is refused", 0
+m_b1ok   db "0.996 runs", 0
+m_b1f32  db "and 0.999 without adam16", 0
+m_mb     db "adam16=1 muon=1 muon_beta=0.999 is refused", 0
+m_mbok   db "0.996 runs", 0
+m_mbf32  db "0.999 with f32 momentum runs", 0
+m_mboff  db "and without muon the setting isn't looked at", 0
+; data sets: part 0 as it is, with no hash (.old) and with another one (.alt)
+%define X "bin\train.exe tiny run=restest_j stop_at=1 data=scratch\restest\"
+r_mix    db X, "mix?.alt", 0
+r_mixold db X, "mixo?.alt", 0
+r_old    db X, "old?.alt", 0
+mix_a    db "scratch\restest\mixa.alt", 0
+mix_b    db "scratch\restest\mixb.alt", 0
+mixo_a   db "scratch\restest\mixoa.alt", 0
+mixo_b   db "scratch\restest\mixob.alt", 0
+old_a    db "scratch\restest\olda.alt", 0
+old_b    db "scratch\restest\oldb.alt", 0
+m_mix    db "a data set with two tokenizers in it is refused", 0
+m_mixold db "so is a file with no hash next to another tokenizer's", 0
+m_oldok  db "next to tokenizer.bin's it's fine", 0
+; a file with no hash on its own: trains, resumes, and goes with checkpoints
+; named for tokenizer.bin or for nothing
+noh      db "scratch\restest\noh.alt", 0
+%define N "bin\train.exe tiny data=scratch\restest\noh.alt run="
+r_noh1   db N, "restest_j stop_at=1", 0
+r_noh2   db N, "restest_j stop_at=2", 0
+r_nohp   db N, "restest_p stop_at=6", 0
+end_j    db "checkpoints\restest_j\step_00000002.ckpt", 0
+m_noh1   db "a file with no hash trains", 0
+m_noh2   db "and resumes", 0
+m_nohh   db "its checkpoint names tokenizer.bin", 0
+m_nohn   db "a checkpoint naming tokenizer.bin goes with it", 0
+m_nohu   db "so does one that names none", 0
+; val= from another tokenizer than the data. otherv is other.alt under a second
+; name, the val file is left out of the data pattern
+otherv   db "scratch\restest\otherv.alt", 0
+%define OV " val=scratch\restest\otherv.alt"
+r_vdiff  db J, "stop_at=1", OV, 0
+r_veval  db J, "eval=1", OV, 0
+r_vnoh   db J, "stop_at=1 val=scratch\restest\noh.alt", 0
+m_vdiff  db "a val file from another tokenizer than the data is refused", 0
+m_veval  db "with eval=1 too", 0
+m_vnoh   db "a val file with no hash goes with tokenizer.bin's data", 0
+; gen= on the good checkpoint
+%define G "bin\train.exe tiny run=restest_p gen=The gen_count=1 data=scratch\restest\"
+run_gd   db G, "other.alt", 0
+run_gm   db G, "mix?.alt", 0
+run_gv   db G, "*.tok val=scratch\restest\otherv.alt", 0
+m_gmix   db "gen= runs on a data set of two tokenizers", 0
+m_gval   db "and with a val file from another one", 0
+run_gt   db G, "*.tok tok=scratch\restest\other.bin", 0
+run_ge   db G, "other.alt eval=1 val=scratch\restest\otherv.alt", 0
+tokbin   db "datasets\tokenizer.bin", 0
+otherbin db "scratch\restest\other.bin", 0
+m_gen1   db "gen= doesn't care which tokenizer the data is from", 0
+m_gen2   db "gen= with another tok= than the checkpoint's is refused", 0
+m_gen3   db "eval=1 still goes by the data", 0
+; five steps with targets and then none: stops at step 6 with 5's save just made
+run_z    db "bin\train.exe tiny run=restest_z data=scratch\restest\five.chat save_every=5 save_bg=1", 0
+pat_z    db "checkpoints\restest_z\*.ckpt", 0
+log_z    db "logs\restest_z.log", 0
+five     db "scratch\restest\five.chat", 0
+s_bgline db "s, in the background)", 0
+s_good5  db "the last good checkpoint is step 5", 0
+s_none   db "this run has no checkpoint yet", 0
 m_val1   db "the val file in another letter case is still left out", 0
 m_val2   db "with forward slashes", 0
 m_val3   db "by a path through ..", 0
@@ -184,12 +260,14 @@ m_valok  db "another file as val stays apart", 0
 align 8
 refusals dq r_batch, 1, m_batch, r_short, 1, m_short, r_b2, 1, m_b2, r_b2b, 1, m_b2b
          dq r_b2ok, 2, m_b2ok, r_b2f32, 2, m_b2f32, r_val1, 1, m_val1, r_val2, 1, m_val2
-         dq r_val3, 1, m_val3, r_valok, 2, m_valok, 0
+         dq r_val3, 1, m_val3, r_valok, 2, m_valok
+         dq r_b1, 1, m_b1, r_b1ok, 2, m_b1ok, r_b1f32, 2, m_b1f32, r_mb, 1, m_mb
+         dq r_mbok, 2, m_mbok, r_mbf32, 2, m_mbf32, r_mboff, 2, m_mboff, 0
 pat_j    db "checkpoints\restest_j\*.ckpt", 0
 ; resumes of the good checkpoint (step 5) with something off about it
 run_pm   db "bin\train.exe tiny run=restest_p data=scratch\restest\*.tok stop_at=6 muon=1", 0
-run_po   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6", 0
-run_pf   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6 forcetok=1", 0
+run_po   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6 val=scratch\restest\otherv.alt", 0
+run_pf   db "bin\train.exe tiny run=restest_p data=scratch\restest\other.alt stop_at=6 forcetok=1 val=scratch\restest\otherv.alt", 0
 run_pi   db "bin\train.exe tiny run=restest_o data=scratch\restest\*.tok stop_at=1 init=scratch\restest\bad.ckpt", 0
 pat_o    db "checkpoints\restest_o\*.ckpt", 0
 other    db "scratch\restest\other.alt", 0
@@ -323,6 +401,16 @@ start:
     call mismatched
     say "a micro-batch without targets", 13, 10
     call emptied
+    say "gen= goes by tok=", 13, 10
+    call sampling
+    say "a data set of two tokenizers", 13, 10
+    call mixed
+    say "a data file with no hash", 13, 10
+    call hashless
+    say "a val file from another tokenizer", 13, 10
+    call valtok
+    say "stopping with a background save just made", 13, 10
+    call lastgood
     jmp t_done
 
 background:
@@ -532,6 +620,10 @@ diverging:
     lea rdx, [s_nanmsg]
     call logged
     check nz, "and the log says it was the loss or the gradient norm"
+    lea rcx, [log_n]
+    lea rdx, [s_good5]
+    call logged
+    check nz, "and that step 5 is the last good checkpoint"
     ; save_every=1: the save comes before any step could show a nan
     lea rcx, [run_n3]
     call run
@@ -739,6 +831,10 @@ loss_only:
     lea rdx, [s_saved]
     call logged
     check z, "and nothing was saved"
+    lea rcx, [log_q]
+    lea rdx, [s_none]
+    call logged
+    check nz, "and that there's no checkpoint"
     add rsp, 40
     pop rsi
     pop rbx
@@ -971,6 +1067,9 @@ mismatched:
     call file_write
     mov rcx, [fh]
     call file_close
+    lea rcx, [other]
+    lea rdx, [otherv]
+    call file_copy
 
     mov rcx, [hashat]
     call headed
@@ -1073,6 +1172,193 @@ emptied:
 .done:
     add rsp, 32
     pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; after mismatched, which left other.alt behind
+sampling:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [tokbin]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    xor qword [rbx+TKH_HASH], 1
+    lea rcx, [otherbin]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    mov rcx, [hashat]
+    call headed
+    exits_with run_gd, 0, m_gen1
+    mov rcx, [hashat]
+    call headed
+    exits_with run_gt, 1, m_gen2
+    mov rcx, [hashat]
+    call headed
+    exits_with run_ge, 1, m_gen3
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+mixed:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+%macro put 1
+    lea rcx, [%1]
+    mov rdx, rbx
+    mov r8, rsi
+    call dump
+%endmacro
+    put mix_a
+    put old_a
+    xor qword [rbx+TF_HASH], 1
+    put mix_b
+    put mixo_b
+    mov qword [rbx+TF_HASH], 0
+    put mixo_a
+    put old_b
+    lea rcx, [pat_j]            ; a checkpoint left behind would be refused on its own
+    call wipe
+    exits_with r_mix, 1, m_mix
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_mixold, 1, m_mixold
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_old, 2, m_oldok
+    mov rcx, [hashat]
+    call headed
+    exits_with run_gm, 0, m_gmix
+    mov rcx, [hashat]
+    call headed
+    exits_with run_gv, 0, m_gval
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+hashless:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    mov qword [rbx+TF_HASH], 0
+    put noh
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_noh1, 2, m_noh1
+    exits_with r_noh2, 2, m_noh2
+    lea rcx, [end_j]
+    call file_read_all
+    xor ecx, ecx
+    test rax, rax
+    jz .h
+    mov rbx, [hashat]
+    cmp [rax+CK_TOKHASH], rbx
+    sete cl
+.h:
+    lea rdx, [m_nohh]
+    call t_ok
+    mov rcx, [hashat]
+    call headed
+    exits_with r_nohp, 2, m_nohn
+    xor ecx, ecx
+    call headed
+    exits_with r_nohp, 2, m_nohu
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; after mismatched and hashless, which left the two val files
+valtok:
+    sub rsp, 40
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_vdiff, 1, m_vdiff
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_veval, 1, m_veval
+    lea rcx, [pat_j]
+    call wipe
+    exits_with r_vnoh, 2, m_vnoh
+    add rsp, 40
+    ret
+
+; rcx = path, rdx = bytes, r8 = how many
+dump:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rbx, rdx
+    mov rsi, r8
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; a tiny step is 8 rows of 128, so tokens 1..5120 are exactly five steps
+lastgood:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [part0]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    or qword [rbx+TF_FLAGS], 1
+    mov ecx, 1
+.m:
+    or word [rbx+rcx*2+TF_SIZE], 0x8000
+    inc ecx
+    cmp ecx, 5120
+    jbe .m
+    lea rcx, [five]
+    mov rdx, rbx
+    mov r8, rsi
+    call dump
+    lea rcx, [pat_z]
+    call wipe
+    lea rcx, [log_z]
+    call file_delete
+    lea rcx, [run_z]
+    call run
+    cmp eax, 6
+    check e, "five steps, then one without targets"
+    lea rcx, [log_z]
+    lea rdx, [s_bgline]
+    call logged
+    check nz, "step 5's background save landed"
+    lea rcx, [log_z]
+    lea rdx, [s_good5]
+    call logged
+    check nz, "and the stop names it as the last good checkpoint"
+    add rsp, 40
     pop rsi
     pop rbx
     ret

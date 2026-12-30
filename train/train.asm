@@ -20,6 +20,7 @@ bits 64
 
 extern ck_reserve
 extern lrat, sched_cfg, sched_down, lr, minlr, warmup, total, linear
+extern ld_sample
 
 extern ExitProcess, SetThreadExecutionState, GetLocalTime
 
@@ -37,6 +38,7 @@ k_warmup  db "warmup", 0
 k_wd      db "wd", 0
 k_b1      db "beta1", 0
 k_b2      db "beta2", 0
+k_mbeta   db "muon_beta", 0
 k_eps     db "eps", 0
 k_clip    db "clip", 0
 k_seed    db "seed", 0
@@ -75,6 +77,9 @@ k_force   db "forcetok", 0
 e_lbatch  db "with long_ctx, batch has to be a multiple of micro x ctx and of micro x long_ctx, or the two phases count different steps", 0
 e_ltok    db "long_tokens is more than tokens: the switch to long_ctx would never happen", 0
 e_b2      db "adam16=1 needs beta2 <= 0.99609375 (1 - 2^-8): bf16 rounds a smaller step of v away and v can't come down", 0
+e_b1      db "adam16=1 needs beta1 <= 0.99609375 (1 - 2^-8): bf16 rounds a smaller step of m away and old gradients never fade", 0
+e_mbeta   db "adam16=1 with muon=1 needs muon_beta <= 0.99609375 (1 - 2^-8): the momentum is bf16 too and a smaller decay is rounded away", 0
+e_toktok  db "that checkpoint was trained with a different tokenizer, pass its own with tok=", 0
 e_adamck  db "this run's checkpoints were written without muon=1, adam's m is no momentum buffer. leave muon off, or start a new run with init=", 0
 e_tokdiff db "that checkpoint was trained with a different tokenizer than this data", 0
 e_tokold  db "that checkpoint doesn't say which tokenizer it had (the old ones all had datasets\tokenizer.bin) and this data is from another one. forcetok=1 takes it anyway", 0
@@ -94,6 +99,8 @@ k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup",
           db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, "forcetok", 0, 0
 e_unknown db "error: unknown setting (in the .cfg or on the command line): ", 0
 e_bare    db "error: one preset name, everything else is key=value. not: ", 0
+s_good    db ". the last good checkpoint is step ", 0
+s_nogood  db ". this run has no checkpoint yet", 0
 s_nan     db "  stopped: the loss or the gradient norm isn't a number at step ", 0
 s_badw    db "  stopped: the weights or adam's state aren't numbers at step ", 0
 e_vram    db "the model doesn't fit in free gpu memory (it would spill into system memory and crawl). close other programs (the free figure only counts this program's share, theirs doesn't show)", 0
@@ -130,7 +137,7 @@ c_eps     dq 1e-8
 c_clip    dq 1.0
 c_temp    dq 0.8
 c_half    dq 0.5
-c_b2max   dq 0.99609375
+c_bmax    dq 0.99609375
 c_one     dq 1.0
 c_pi      dq 3.141592653589793
 c_nan     dq 0x7ff8000000000000
@@ -202,6 +209,7 @@ mbsz      resq 1                ; ...plus its sorted rows
 step      resq 1                ; steps launched
 nrep      resq 1                ; next step to report
 lastsave  resq 1
+good      resq 1                ; step of the newest checkpoint on disk, 0 = none
 logh      resq 1
 tctx      resq 1
 valchat   resq 1                ; the val file is chat data
@@ -320,6 +328,13 @@ start:
     mov [tctx], rax
     mov rax, [mdl+MD_T]
     mov [ld_ctx], rax
+    cmp qword [evalm], 0        ; eval=1 wins over gen=
+    jne .read
+    lea rcx, [k_gen]
+    xor edx, edx
+    call cfg_str
+    mov [ld_sample], rax
+.read:
     mov rcx, [datapat]
     mov rdx, [valpath]
     call ld_init
@@ -539,9 +554,26 @@ settings:
     cmp dword [mdl_adam16], 0
     je .b2ok
     movsd xmm0, [opt+OP_B2]
-    comisd xmm0, [c_b2max]
-    jbe .b2ok
+    comisd xmm0, [c_bmax]
+    jbe .b1
     lea rcx, [e_b2]
+    call fatal
+    ; m decays the same way, and so does muon's momentum, which sits in it
+.b1:
+    movsd xmm0, [opt+OP_B1]
+    comisd xmm0, [c_bmax]
+    jbe .mb
+    lea rcx, [e_b1]
+    call fatal
+.mb:
+    cmp dword [mdl_muon], 0
+    je .b2ok
+    lea rcx, [k_mbeta]
+    xorpd xmm1, xmm1            ; unset is model.asm's default, well under
+    call cfg_float
+    comisd xmm0, [c_bmax]
+    jbe .b2ok
+    lea rcx, [e_mbeta]
     call fatal
 .b2ok:
     cfgf opt+OP_EPS, k_eps, c_eps
@@ -803,13 +835,23 @@ dirs:
     add rsp, 40
     ret
 
-; the loaded checkpoint (hdr) and the data have to come from one tokenizer. the
-; rule for the old ones that don't say is chat\tokpick.asm's
+; the loaded checkpoint (hdr) and the data have to come from one tokenizer. gen=
+; never trains or scores on the data, so there it's tok='s file that has to match.
+; the rule for the old ones that don't say is chat\tokpick.asm's
 tok_match:
     sub rsp, 40
     mov rax, [hdr+CK_TOKHASH]
     test rax, rax
     jz .old
+    cmp qword [ld_sample], 0
+    je .data
+    mov rax, [hdr+CK_TOKHASH]
+    cmp rax, [tok_hash]
+    je .ok
+    lea rcx, [e_toktok]
+    call fatal
+.data:
+    mov rax, [hdr+CK_TOKHASH]
     cmp rax, [ld_hash]
     je .ok
     lea rcx, [e_tokdiff]
@@ -868,6 +910,7 @@ resume:
 .mok:
     mov rax, [hdr+CK_STEP]
     mov [step], rax
+    mov [good], rax
     mov [stats+PS_STEP], rax
     mov rax, [hdr+CK_SEEN]
     mov [stats+PS_SEEN], rax
@@ -1660,7 +1703,27 @@ diverged:
     mov rdx, rbx
     call fmt_dec
     mov rdi, rax
-    emit ". nothing saved, the checkpoints on disk are as they were", 13, 10
+    ; not "nothing saved": a background save may have landed just above
+    cmp qword [good], 0
+    je .nogood
+    lea rsi, [s_good]
+.g:
+    movsb
+    cmp byte [rsi], 0
+    jne .g
+    mov rcx, rdi
+    mov rdx, [good]
+    call fmt_dec
+    mov rdi, rax
+    jmp .nl
+.nogood:
+    lea rsi, [s_nogood]
+.n:
+    movsb
+    cmp byte [rsi], 0
+    jne .n
+.nl:
+    emit 13, 10
     lea rcx, [msg+2048]
     mov rdx, rdi
     call note
@@ -2266,6 +2329,8 @@ save:
     mov rdx, [step]
     call diverged
 .written:
+    mov rax, [step]
+    mov [good], rax
     mov rdx, [keep]
     test rdx, rdx               ; keep=0 keeps them all (prune would take the new one too)
     jz .kept
@@ -2315,6 +2380,8 @@ saved:
     mov rdx, [bgstep]
     call diverged
 .landed:
+    mov rax, [bgstep]
+    mov [good], rax
     lea rdi, [msg+2048]
     emit "  ", 27, "[90msaved step "
     mov rcx, rdi

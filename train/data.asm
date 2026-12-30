@@ -18,6 +18,10 @@ PCHUNK equ 8 << 20              ; prefetch 8M tokens (16 MB) at a time
 section .rdata
 e_none   db "no .tok files match the data pattern", 0
 e_tok    db "not a .tok file for this vocab: ", 0
+e_mixed  db "those two data files are from different tokenizers, a data set has to come from one", 0
+e_valtok db "the val file and the training data are from different tokenizers, the loss would mean nothing", 0
+s_and    db " and ", 0
+d_tok    db "datasets\tokenizer.bin", 0
 e_short  db "the val file is too short for val_batches", 0
 e_block  db "packed for a different ctx: ", 0
 e_cut    db "the file is shorter than its header says (cut short?): ", 0
@@ -25,13 +29,14 @@ e_part   db "rowpack didn't finish this set, delete it and pack again: ", 0
 
 section .bss
 alignb 8
-global ld_nfiles, ld_file, ld_off, ld_chat, ld_ctx, ld_hash
+global ld_nfiles, ld_file, ld_off, ld_chat, ld_ctx, ld_hash, ld_sample
 ld_nfiles resq 1
 ld_file   resq 1                ; file the next row comes from
 ld_off    resq 1                ; and its first token
 ld_chat   resq 1                ; 1 = chat files, MASKBIT marks the targets
 ld_ctx    resq 1                ; the model's ctx, packed files have to match
 ld_hash   resq 1                ; the tokenizer that made the data, for the checkpoint
+ld_sample resq 1                ; nonzero = gen=, nothing gets read so anything goes
 disj      resq 1                ; 1 = the mapped file has TF_DISJ
 vchat     resq 1
 keepctx   resq 1
@@ -111,11 +116,23 @@ ld_init:
     lea rcx, [e_none]
     call fatal
 .have:
-    ; every header gets checked now, not hours in when the reader gets there
+    ; every header gets checked now, not hours in when the reader gets there.
+    ; one tokenizer for all of them (r12: the first one's)
+    mov qword [mapped], -1
     xor esi, esi
 .check:
     mov rcx, rsi
     call use
+    mov rax, [ld_hash]
+    test rsi, rsi
+    jnz .cmp
+    mov r12, rax
+.cmp:
+    cmp rax, r12
+    je .same
+    cmp qword [ld_sample], 0
+    je .mixed
+.same:
     inc rsi
     cmp rsi, rbx
     jb .check
@@ -131,6 +148,36 @@ ld_init:
     pop rdi
     pop rsi
     pop rbx
+    ret
+.mixed:
+    mov rcx, [names]
+    call print_z
+    lea rcx, [s_and]
+    call print_z
+    lea rax, [names]
+    mov rcx, [rax+rsi*8]
+    call print_z
+    lea rcx, [e_mixed]
+    call fatal
+
+; rax = datasets\tokenizer.bin's hash, 0 if it can't be read
+def_hash:
+    sub rsp, 56
+    mov qword [rsp+32], 0
+    lea rcx, [d_tok]
+    call file_map
+    test rax, rax
+    jz .done
+    cmp rdx, TKH_SIZE
+    jb .unmap
+    mov rdx, [rax+TKH_HASH]
+    mov [rsp+32], rdx
+.unmap:
+    mov rcx, rax
+    call file_unmap
+.done:
+    mov rax, [rsp+32]
+    add rsp, 56
     ret
 
 ; rcx = path, rdx = 52 bytes for what windows knows about it. eax = 0 if it can't
@@ -225,6 +272,12 @@ mapfile:
     cmp rcx, [ld_ctx]
     jne .block
 .ok:
+    ; an old file that doesn't say is datasets\tokenizer.bin's
+    cmp qword [ld_hash], 0
+    jne .hashed
+    call def_hash
+    mov [ld_hash], rax
+.hashed:
     add rsp, 32
     pop rbx
     ret
@@ -357,10 +410,24 @@ ld_val:
     mov rax, [ld_ctx]
     mov [keepctx], rax
     mov [ld_ctx], r13
+    mov rsi, [ld_hash]          ; the training data's
     mov rcx, rbx
     call mapfile
     mov rax, [keepctx]
     mov [ld_ctx], rax
+    cmp rsi, [ld_hash]
+    je .tokok
+    cmp qword [ld_sample], 0
+    jne .tokok
+    mov rcx, rbx
+    call print_z
+    lea rcx, [s_and]
+    call print_z
+    mov rcx, [names]
+    call print_z
+    lea rcx, [e_valtok]
+    call fatal
+.tokok:
     mov rax, [ld_chat]
     mov [vchat], rax
     ; rows * T, plus one for the last target, or rows * (T+1)
