@@ -4,6 +4,7 @@ rem mkollama checkpoint tag ctx [name] [modelfile] [tokenizer] [forcetok]   e.g.
 rem bin\gguf turns the checkpoint into models\mnemonic-<tag>-{q8_0,q4_0,f16}.gguf, then these
 rem become the ollama models <name>:<tag> (q8_0), <name>:<tag>-q4_0 and <name>:<tag>-f16.
 rem name defaults to mnemonic. chat\Modelfile has the chat template and the sampling settings
+rem (sized for a context of 2048. a model with 1024 takes chat\Modelfile.1024: mkollama ckpt 126m 1024 mnemonic chat\Modelfile.1024)
 rem gguf takes the tokenizer the checkpoint names, so the 6th is rarely needed. an old checkpoint names none
 rem and gets tokenizer.bin, for another one add the word: ... chat\Modelfile datasets\tokenizer-v2.bin forcetok
 pushd "%~dp0"

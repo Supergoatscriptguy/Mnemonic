@@ -1,4 +1,8 @@
-TEMPLATE """{{- range .Messages }}<|{{ .Role }}|>{{ .Content }}<|end|>{{ end }}<|assistant|>"""
+# a chat that outgrows the context loses its oldest messages whole: the template starts at the first
+# user message from which everything is under 4000 characters (the newest message always stays). without
+# that llama.cpp runs out of room in the middle of a reply and throws half the context away right there.
+# 4000 characters is about 1000 tokens of plain text, which leaves room for a reply of 700
+TEMPLATE """{{- $on := false }}{{ range $i, $m := .Messages }}{{ if and (not $on) (eq $m.Role "user") }}{{ $s := "" }}{{ range slice $.Messages $i }}{{ $s = print $s .Content }}{{ end }}{{ if or (lt (len $s) 4000) (eq (len (slice $.Messages $i)) 1) }}{{ $on = true }}{{ end }}{{ end }}{{ if or $on (eq $m.Role "system") }}<|{{ $m.Role }}|>{{ $m.Content }}<|end|>{{ end }}{{ end }}<|assistant|>"""
 PARAMETER stop <|end|>
 PARAMETER temperature 0.7
 PARAMETER top_p 0.9
