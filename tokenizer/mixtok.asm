@@ -2,7 +2,8 @@
 ; one training stream out of several .tok sources, document by document, each source
 ; taking its share of the tokens by weight, and every document only once (by hash of
 ; its tokens). weight 0 means: never emit these (e.g. the val shard). the output goes
-; in pieces of 256M tokens: <prefix>_000.tok, _001, ...
+; in pieces of 256M tokens: <prefix>_000.tok, _001, ... all sources have to be from
+; one tokenizer
 ;   bin\mixtok datasets\mix\a 850e6 0 datasets\fineweb\shard_01822.tok
 ;       60 datasets\fineweb\shard_000*.tok 40 datasets\dclm\*.tok
 ; uses: tokenizer\tok tokenizer\pretok
@@ -43,6 +44,9 @@ e_short db "shorter than its header says: ", 0
 e_full  db "more documents than the hash set holds", 0
 e_write db "couldn't write", 0
 e_there db "there's already output under that prefix, delete it or pick another", 0
+e_mixed db "those two sources are from different tokenizers, one stream has to come from one", 0
+s_and   db " and ", 0
+d_tok   db "datasets\tokenizer.bin", 0
 s_ext   db ".tok", 0
 s_first db "_000.tok", 0
 
@@ -60,6 +64,7 @@ ndocsc  resq 1                  ; docs in it
 piece   resq 1
 hdr     resb TF_SIZE
 path    resb 1024
+mark    resq 1                  ; the sources' tokenizer
 
 section .text
 
@@ -100,6 +105,7 @@ start:
     call mem_alloc
     mov [obuf], rax
     call open_sources
+    call marks
     call excludes
     call mix
     call finish_piece
@@ -153,6 +159,99 @@ open_sources:
     lea rax, [argv]
     mov rcx, [rax+rbx*8+8]
     call fatal
+
+; every file's tokenizer mark, before anything gets written. ids from two
+; tokenizers in one stream would be garbage, and an excluded source hashed in other
+; ids wouldn't exclude a thing. a file with no mark is datasets\tokenizer.bin's
+; (like bin\train reads it). files that aren't .tok are next_file's to complain about
+marks:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 112                ; [rsp+32] = a header
+    xor r13d, r13d              ; tokenizer.bin's hash, 0 if it can't be read
+    lea rcx, [d_tok]
+    call file_map
+    test rax, rax
+    jz .def
+    cmp rdx, TKH_SIZE
+    jb .unmap
+    mov r13, [rax+TKH_HASH]
+.unmap:
+    mov rcx, rax
+    call file_unmap
+.def:
+    xor r14d, r14d              ; the first file's name, 0 = none yet
+    xor ebx, ebx                ; source
+.s:
+    cmp rbx, [nsrc]
+    jae .done
+    imul rsi, rbx, SR_SIZE
+    lea rax, [srcs]
+    add rsi, rax
+    xor edi, edi                ; file
+.f:
+    cmp rdi, [rsi+SR_NFILES]
+    jae .ns
+    mov rcx, [rsi+SR_NAMES]
+    mov r12, [rcx+rdi*8]
+    inc rdi
+    mov rcx, r12
+    call file_open
+    cmp rax, -1
+    je .f
+    mov r15, rax
+    mov rcx, rax
+    lea rdx, [rsp+32]
+    mov r8d, TF_SIZE
+    call file_read
+    mov [rsp+96], rax
+    mov rcx, r15
+    call file_close
+    cmp qword [rsp+96], TF_SIZE
+    jne .f
+    mov rax, TF_MAGIC_V
+    cmp [rsp+32+TF_MAGIC], rax
+    jne .f
+    mov rax, [rsp+32+TF_HASH]
+    test rax, rax
+    jnz .has
+    mov rax, r13
+.has:
+    test r14, r14
+    jnz .cmp
+    mov r14, r12
+    mov [mark], rax
+    jmp .f
+.cmp:
+    cmp rax, [mark]
+    je .f
+    mov rcx, r14
+    call print_z
+    lea rcx, [s_and]
+    call print_z
+    mov rcx, r12
+    call print_z
+    say 13, 10
+    lea rcx, [e_mixed]
+    call fatal
+.ns:
+    inc rbx
+    jmp .s
+.done:
+    add rsp, 112
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
 
 ; rsi = source. maps its next file. eax = 0 when there are none left
 next_file:

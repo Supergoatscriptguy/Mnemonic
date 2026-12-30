@@ -97,6 +97,12 @@ start:
     call t_attn
     call t_whole
     call t_efp8
+    say "all of it again with untied=1 embed_norm=1", 13, 10
+    mov qword [mdl+MD_UNTIED], 1
+    mov qword [mdl+MD_ENORM], 1
+    call t_whole
+    call t_efp8
+    call t_tabs
     jmp t_done
 
 ; ecx = B, edx = T, r8d = query heads, r9d = kv heads, for t_attn
@@ -1091,7 +1097,8 @@ c_wg8lo dq 1e-3                 ; it's ~0.05
 m_wg8   db "the fp8 matmuls ran: |g_fp8 - g_bf16| / |g_bf16| over everything is above 1e-3", 0
 c_lg    dq 0.15
 c_llo   dq 1e-4
-m_le    db "fp8_logits: E's gradient vs fp8 alone, between 1e-4 and 0.15", 0
+m_le    db "fp8_logits: the output matrix's gradient vs fp8 alone, between 1e-4 and 0.15", 0
+m_lg    db "fp8_logits: its logits vs the bf16 matmul's, |a - b| / |a| under 0.15", 0
 m_ll    db "fp8_logits: the other gradients vs fp8 alone, between 1e-4 and 0.15", 0
 
 section .bss
@@ -1107,6 +1114,7 @@ wg3     resq 1
 wg4     resq 1
 wg5     resq 1
 wg6     resq 1
+lg0     resq 1
 wm      resq 1
 
 section .text
@@ -1171,6 +1179,29 @@ between:
     add rsp, 40
     ret
 
+; rax = a host copy of wmb's logits (M x V f32)
+wlogits:
+    push rbx
+    sub rsp, 32
+    lea rcx, [wmb]
+    mov edx, FW_LOGITS
+    call model_fwd
+    mov rcx, [mdl+MD_M]
+    imul rcx, [mdl+MD_V]
+    shl rcx, 2
+    call mem_alloc
+    mov rbx, rax
+    mov rcx, rax
+    mov rdx, [d_logits]
+    mov r8, [mdl+MD_M]
+    imul r8, [mdl+MD_V]
+    shl r8, 2
+    call gpu_down
+    mov rax, rbx
+    add rsp, 32
+    pop rbx
+    ret
+
 ; fp8_logits on top of fp8
 t_fp8l:
     push rbx
@@ -1184,8 +1215,26 @@ t_fp8l:
     mov [wg6], rax
     mov rcx, [wg1]
     call wrun                       ; fp8 alone
+    call wlogits                    ; fp8 layers, bf16 logits matmul
+    mov [lg0], rax
     mov dword [mdl_fp8l], 1
-    call model_cast                 ; E's fp8 copies
+    call model_cast                 ; the output matrix's fp8 copies
+    ; the loss at init is ln V whatever the output matrix holds, so compare the
+    ; logits: a copy of the wrong table (E for U) is off by more than its size
+    call wlogits
+    mov rsi, [lg0]
+    mov rdi, rax
+    xor ecx, ecx
+    mov rdx, [mdl+MD_M]
+    imul rdx, [mdl+MD_V]
+    call gdist
+    movsd xmm2, xmm0
+    movsd xmm1, [c_lg]
+    comisd xmm1, xmm0
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_lg]
+    call t_okf
     mov rcx, [wg2]
     call wrun
     movsd [rsp+32], xmm0
@@ -1206,20 +1255,26 @@ t_fp8l:
     mov rcx, [wg6]
     mov rdx, [wg2]
     lea r8, [lim_acc]
+    cmp qword [mdl+MD_UNTIED], 0
+    je .lr
+    lea r8, [lim_mx]
+.lr:
     lea r9, [s_lref]
     call tcmp
 
-    ; E's gradient on its own, and everything else: the big one would hide it
+    ; the output matrix's gradient on its own (E, or U: the table right before the
+    ; layers), and everything after it: the big one would hide it
     mov rsi, [wg1]
     mov rdi, [wg2]
-    xor ecx, ecx
-    mov rdx, [mdl+MD_V]
-    imul rdx, [mdl+MD_D]
+    mov rcx, [mdl+MD_V]
+    imul rcx, [mdl+MD_D]
+    neg rcx
+    add rcx, [mdl+MD_LOFF]
+    mov rdx, [mdl+MD_LOFF]
     call gdist
     lea rcx, [m_le]
     call between
-    mov rcx, [mdl+MD_V]
-    imul rcx, [mdl+MD_D]
+    mov rcx, [mdl+MD_LOFF]
     mov rdx, [mdl+MD_NP]
     call gdist
     lea rcx, [m_ll]
@@ -1501,17 +1556,21 @@ align 8
 ;   bf16 vs f32    3.4e-3 4.9e-3 5.1e-3 6.0e-3 5.8e-3 5.0e-3 6.0e-3 3.4e-3
 ;   fp8_logits     0.034  0.059  0.049  0.059  0.048  0.055  0.063  0.030
 ;   fp8_logits gemm_mx vs mm_mx: 2.4e-7 at worst, held to lim_acc
-;        embedding  wqkv    wo      w1/w3   w2      attn norm  mlp norm  final norm
-lim_fast dq 4.5e-3,   8.0e-3, 6.6e-3, 8.4e-3, 8.6e-3, 7.6e-3,    9.3e-3,   2.8e-3
-lim_fp8  dq 0.072,    0.136,  0.137,  0.155,  0.154,  0.136,     0.170,    0.061
-lim_acc  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6
-lim_uns  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6
+;        embedding  wqkv    wo      w1/w3   w2      attn norm  mlp norm  final norm  output table (untied)
+lim_fast dq 4.5e-3,   8.0e-3, 6.6e-3, 8.4e-3, 8.6e-3, 7.6e-3,    9.3e-3,   2.8e-3, 4.0e-4
+lim_fp8  dq 0.072,    0.136,  0.137,  0.155,  0.154,  0.136,     0.170,    0.061, 3.0e-3
+lim_acc  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6, 1e-6
+lim_uns  dq 1e-6,     1e-6,   1e-6,   1e-6,   1e-6,   1e-6,      1e-6,     1e-6, 1e-6
 ; bin\model long, T 4096. measured: 1.7e-3 3.0e-3 2.5e-3 3.4e-3 3.5e-3 3.0e-3 3.8e-3
 ; 4.2e-4, and fp8 0.029 0.067 0.066 0.070 0.070 0.070 0.075 0.010
-lim_fl   dq 3.4e-3,   6.0e-3, 5.1e-3, 6.8e-3, 7.0e-3, 6.0e-3,    7.7e-3,   8.5e-4
-lim_fl8  dq 0.058,    0.135,  0.133,  0.141,  0.141,  0.140,     0.150,    0.021
-lim_32   dq 6.8e-3,   9.8e-3, 1.0e-2, 1.2e-2, 1.2e-2, 1.0e-2,    1.2e-2,   6.8e-3
-lim_ll   dq 0.068,    0.118,  0.099,  0.119,  0.097,  0.111,     0.126,    0.061
+lim_fl   dq 3.4e-3,   6.0e-3, 5.1e-3, 6.8e-3, 7.0e-3, 6.0e-3,    7.7e-3,   8.5e-4, 3.4e-3
+lim_fl8  dq 0.058,    0.135,  0.133,  0.141,  0.141,  0.140,     0.150,    0.021, 0.058
+lim_32   dq 6.8e-3,   9.8e-3, 1.0e-2, 1.2e-2, 1.2e-2, 1.0e-2,    1.2e-2,   6.8e-3, 4.7e-3
+lim_ll   dq 0.068,    0.118,  0.099,  0.119,  0.097,  0.111,     0.126,    0.061, 0.068
+; gemm_mx against mm_mx's plain fma sum. tied they agree to 2e-7. untied, a few rows
+; of x come out of the tensor cores up to 3.1e-3 off (their block-scaled mma isn't
+; exact for every input: mm_mx matched the same sum done on the cpu, gemm_mx didn't)
+lim_mx   dq 6.5e-3,   6.5e-3, 6.5e-3, 6.5e-3, 6.5e-3, 6.5e-3,    6.5e-3,   6.5e-3, 6.5e-3
 c_acl    dq 1e-6
 s_32     db "bf16 activations vs f32 (naive both)", 0
 s_lref   db "fp8_logits, gemm_mx vs mm_mx", 0
@@ -1532,10 +1591,11 @@ tk_2     db "w2", 0
 tk_n1    db "attn norm", 0
 tk_n2    db "mlp norm", 0
 tk_nf    db ", final norm", 0
+tk_u     db ", output table", 0
 s_layer  db ", layer ", 0
 s_worst  db ", worst tensor", 0
 align 8
-tk_names dq tk_emb, tk_qkv, tk_o, tk_13, tk_2, tk_n1, tk_n2, tk_nf
+tk_names dq tk_emb, tk_qkv, tk_o, tk_13, tk_2, tk_n1, tk_n2, tk_nf, tk_u
 
 section .bss
 alignb 8
@@ -1573,6 +1633,12 @@ tensors:
     mov r8, [mdl+MD_V]
     imul r8, [mdl+MD_D]
     tadd 0, r8, r8
+    cmp qword [mdl+MD_UNTIED], 0
+    je .nou
+    mov r8, [mdl+MD_V]
+    imul r8, [mdl+MD_D]
+    tadd 8, r8, r8
+.nou:
     xor ebx, ebx
 .l:
     cmp rbx, [mdl+MD_L]
@@ -1726,8 +1792,8 @@ tensor_name:
     mov rax, [rax+rbx*8]
     test rax, rax
     jz .kind
-    cmp rax, 7
-    je .kind
+    cmp rax, 7                  ; no layer for the final norm or U
+    jae .kind
     lea rdx, [s_layer]
     call fmt_str
     mov rcx, rax
@@ -2052,6 +2118,213 @@ t_efp8:
     add rsp, 40
     pop rdi
     pop rsi
+    ret
+
+; ---- the tables' own adam settings on the card's path: bf16, fp8 with the tables'
+; bf16 copies, adam16 (and muon's compact v). one step each, against the plain one
+; launch. the values themselves are test\grad's job, here it's where they land
+section .rdata
+align 8
+thi      dq 3e-2
+m_tsame  db "tables at the run's own settings: the same weights, m, v and bf16 copy, bit for bit", 0
+m_te     db "another lr for E moves E and nothing else", 0
+m_tu     db "another lr for U moves U and nothing else", 0
+
+section .bss
+alignb 8
+tp       resq 4                 ; per variant: the weights, then m and v, then bf16
+tsz      resq 3                 ; bytes of each
+
+section .text
+
+; ecx = variant: 0 no tables, 1 tables like the run, 2 E's lr up, 3 U's
+trun:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov ebx, ecx
+    mov ecx, 11
+    call model_init
+    xor eax, eax
+    test ebx, ebx
+    setnz al
+    mov [mdl_tabs], eax
+    lea rsi, [opt]
+    lea rdi, [tabs+TB_E]
+    mov ecx, 5
+    rep movsq
+    lea rsi, [opt]
+    lea rdi, [tabs+TB_U]
+    mov ecx, 5
+    rep movsq
+    mov rax, [thi]
+    cmp ebx, 2
+    jne .u
+    mov [tabs+TB_E+OP_LR], rax
+.u:
+    cmp ebx, 3
+    jne .g
+    mov [tabs+TB_U+OP_LR], rax
+.g:
+    mov rcx, [wg1]
+    call wrun
+    lea rcx, [opt]
+    mov edx, 1
+    call model_step
+    mov dword [mdl_tabs], 0
+    mov rax, [tsz]
+    add rax, [tsz+8]
+    add rax, [tsz+16]
+    mov rcx, rax
+    call mem_alloc
+    lea rdx, [tp]
+    mov [rdx+rbx*8], rax
+    mov rsi, rax
+    mov rcx, rsi
+    mov rdx, [d_params]
+    mov r8, [tsz]
+    call gpu_down
+    add rsi, [tsz]
+    mov rcx, rsi
+    mov rdx, [d_adm]
+    mov r8, [tsz+8]
+    call gpu_down
+    add rsi, [tsz+8]
+    mov rcx, rsi
+    mov rdx, [d_bf]
+    mov r8, [tsz+16]
+    call gpu_down
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; ecx = variant, rdx = first param, r8 = how many, r9d = 1 if they should differ
+; from variant 0, else 0. eax = 1 if that's how it is
+tcmpw:
+    push rsi
+    push rdi
+    lea rax, [tp]
+    mov rsi, [rax]
+    mov rdi, [rax+rcx*8]
+    lea rsi, [rsi+rdx*4]
+    lea rdi, [rdi+rdx*4]
+    mov rcx, r8
+    repe cmpsd
+    setne al
+    movzx eax, al
+    cmp eax, r9d
+    sete al
+    movzx eax, al
+    pop rdi
+    pop rsi
+    ret
+
+
+; variant %1: E should differ if %2, U if %3, and the layers and norms not at all
+%macro moved 4
+    mov ecx, %1
+    xor edx, edx
+    mov r8, rsi
+    mov r9d, %2
+    call tcmpw
+    mov ebx, eax
+    mov ecx, %1
+    mov rdx, rsi
+    mov r8, rsi
+    mov r9d, %3
+    call tcmpw
+    and ebx, eax
+    mov ecx, %1
+    mov rdx, [mdl+MD_LOFF]
+    mov r8, [mdl+MD_NP]
+    sub r8, rdx
+    xor r9d, r9d
+    call tcmpw
+    and ebx, eax
+    mov ecx, ebx
+    lea rdx, [%4]
+    call t_ok
+%endmacro
+
+t_tabs:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    call model_config           ; for muon's defaults, the shape goes over it
+    mov qword [mdl+MD_L], 2
+    mov qword [mdl+MD_D], 128
+    mov qword [mdl+MD_H], 2
+    mov qword [mdl+MD_KVH], 1
+    mov qword [mdl+MD_F], 384
+    mov qword [mdl+MD_V], 512
+    mov qword [mdl+MD_T], WT
+    mov qword [mdl+MD_B], WB
+    mov qword [mdl+MD_UNTIED], 1
+    mov qword [mdl+MD_ENORM], 1
+    mov dword [mdl_fast], 1
+    mov dword [mdl_fp8], 1
+    mov dword [mdl_adam16], 1
+    mov dword [mdl_bfall], 0
+    mov dword [mdl_streams], 1
+    xor edi, edi                ; muon off, then on
+.m:
+    say "the tables' own adam, muon="
+    mov ecx, edi
+    call print_dec
+    say 13, 10
+    mov [mdl_muon], edi
+    mov ecx, 2
+    call model_setup
+    lea rcx, [wmb]
+    call wbatch
+    mov rcx, [mdl+MD_NP]
+    shl rcx, 2
+    mov [tsz], rcx
+    call mem_alloc
+    mov [wg1], rax
+    mov rax, [mdl+MD_NP]
+    add rax, [mdl_nv]
+    add rax, rax
+    mov [tsz+8], rax
+    mov rax, [mdl+MD_LOFF]      ; what has a bf16 copy under fp8
+    add rax, rax
+    mov [tsz+16], rax
+    xor ebx, ebx
+.v:
+    mov ecx, ebx
+    call trun
+    inc ebx
+    cmp ebx, 4
+    jb .v
+    mov rsi, [tp]
+    mov rdi, [tp+8]
+    mov rcx, [tsz]
+    add rcx, [tsz+8]
+    add rcx, [tsz+16]
+    repe cmpsb
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_tsame]
+    call t_ok
+    mov rsi, [mdl+MD_V]
+    imul rsi, [mdl+MD_D]
+    moved 2, 1, 0, m_te
+    moved 3, 0, 1, m_tu
+    inc edi
+    cmp edi, 2
+    jb .m
+    mov dword [mdl_muon], 0
+    mov dword [mdl_fp8], 0
+    mov dword [mdl_adam16], 0
+    mov dword [mdl_bfall], 1
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; ---- long rows: T 4096, fast against naive, fp8, and recompute (long.cfg's long

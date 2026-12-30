@@ -111,6 +111,13 @@ start:
     mov dword [mdl_fp8l], 1
     call model_cast
     call round
+    ; the kept rows go through the output matrix, U when untied
+    say "the same with untied=1 embed_norm=1", 13, 10
+    mov qword [mdl+MD_UNTIED], 1
+    mov qword [mdl+MD_ENORM], 1
+    mov ecx, 2
+    call setup
+    call round
     jmp t_done
 
 ; ecx = bytes per activation. the model, its weights and the micro-batch

@@ -2,7 +2,9 @@
 ; a tiny model with awkward sizes, random tokens. for every parameter tensor, nudge
 ; it along a direction u and compare (L(w + eu) - L(w - eu)) / 2e with g.u, once
 ; along the gradient itself and once along a random direction. then all of it again
-; with the chat mask on
+; with the chat mask on.
+; after that untied=1 (an output table of its own) with its adam settings, then
+; embed_norm=1 on top, and init_style=nano's weights
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -28,6 +30,13 @@ c_eps   dq 1e-3
 c_shift dq 2e-4                 ; aim for a loss change this big, well above f32 noise
 c_tol   dq 3e-3
 c_half  dq 0.5
+c_eeps  dq 1e-5
+c_1em6y dq 1e-6
+; the tables' own adam settings (TB_*): everything differs from the run's, and E's
+; rate and decay from U's
+own     dq 3e-2, 0.8, 0.9, 1e-3, 0.0
+        dq 5e-3, 0.8, 0.9, 1e-3, 0.2
+m_y     db "embed_norm: the stream is E[tok] / sqrt(mean(E[tok]^2) + 1e-5) (max rel err)", 0
 m_loss  db "loss at init = ln(97) +- 0.05", 0
 
 section .bss
@@ -42,6 +51,7 @@ u       resq 1                  ; direction
 loss0   resq 1
 ldiv    resq 1                  ; f64, how many targets the loss is a mean over
 eps     resq 1
+shift   resq 1                  ; how much fd wants the loss to move
 tname   resb 64
 ; t_adam16's f32 constants: b1 b2 1-b1 1-b2 -lr eps -lr*wd, then bc1 bc2 for steps 1, 2
 ac      resd 12
@@ -66,6 +76,8 @@ start:
     mov qword [mdl+MD_NAIVE], 1
     mov rax, __?float64?__(10000.0)
     mov [mdl+MD_ROPE], rax
+    mov rax, [c_shift]
+    mov [shift], rax
     mov ecx, 4
     call model_setup
     call model_summary
@@ -161,7 +173,456 @@ start:
     call t_overfit
     call t_adam16
     call t_mask
+
+    ; an output table of its own. the tokens go back to plain ones
+    say "untied=1", 13, 10
+    mov qword [mdl+MD_UNTIED], 1
+    call again
+    call allfd
+    say "untied=1, E and U with adam settings of their own", 13, 10
+    mov dword [mdl_tabs], 1
+    lea rsi, [own]
+    lea rdi, [tabs]
+    mov ecx, TB_SIZE / 8
+    rep movsq
+    call t_adam
+    mov dword [mdl_tabs], 0
+    say "untied=1 embed_norm=1", 13, 10
+    mov qword [mdl+MD_ENORM], 1
+    call again
+    call t_enorm
+    ; at init the layers add next to nothing to the embedding, the final norm takes
+    ; its length back out and the radial part of dy (the only thing embed_norm's
+    ; backward removes) is about zero: fd passed with that term left out. layers
+    ; 25 times louder give it something to do. and E at rms 1: at 0.02 the norm
+    ; makes a nudge 50 times longer and fd's own error swamps the rest
+    call louder
+    ; with the stream at rms 1 the mlp norms' gradients get tiny, and a step that
+    ; moves the loss 2e-4 is so long there that fd's own error takes over (it falls
+    ; with the step's square: 2.5e-2, then 1.5e-3 at a quarter of it)
+    mov rax, __?float64?__(4e-5)
+    mov [shift], rax
+    call allfd
+    call radial
+    say "init_style=nano", 13, 10
+    call t_nano
     jmp t_done
+
+; the model again after a change of shape: fresh weights, w0, and the plain
+; batch (no chat mask)
+again:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov ecx, 4
+    call model_setup
+    mov ecx, 7
+    call model_init
+    mov rsi, [htok]
+    xor ebx, ebx
+.t:
+    and word [rsi+rbx*2], 0x7fff
+    inc ebx
+    cmp ebx, TB * (TT + 1)
+    jb .t
+    mov rcx, [mb+MB_TOK]
+    mov rdx, rsi
+    mov r8d, 4096
+    call gpu_up
+    mov eax, __?float32?__(0.037037037037037035)
+    mov [mb+MB_SCALE], eax
+    mov dword [mb+MB_FLAGS], 0
+    mov rax, __?float64?__(27.0)
+    mov [ldiv], rax
+    mov rbx, [mdl+MD_NP]
+    lea rcx, [rbx*4]
+    call mem_alloc
+    mov [g0], rax
+    lea rcx, [rbx*4]
+    call mem_alloc
+    mov [w0], rax
+    lea rcx, [rbx*4]
+    call mem_alloc
+    mov [u], rax
+    mov rcx, [w0]
+    mov rdx, [d_params]
+    lea r8, [rbx*4]
+    call gpu_down
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; scaling a row of E leaves y alone, so dE's row has to be at right angles to E's.
+; fd can't see this one: along g a radial error only counts squared. g0 is allfd's
+section .rdata
+align 8
+c_cos   dq 1e-4
+m_radial db "embed_norm: every row of dE is orthogonal to E's (the worst |cos|)", 0
+section .text
+radial:
+    sub rsp, 40
+    mov rax, [w0]
+    mov r8, [g0]
+    xorpd xmm5, xmm5            ; worst
+    xor edx, edx                ; rows
+.row:
+    xorpd xmm0, xmm0            ; g.w
+    xorpd xmm1, xmm1            ; |g|^2
+    xorpd xmm2, xmm2            ; |w|^2
+    xor ecx, ecx
+.v:
+    cvtss2sd xmm3, [rax+rcx*4]
+    cvtss2sd xmm4, [r8+rcx*4]
+    movapd [rsp], xmm3
+    mulsd xmm3, xmm4
+    addsd xmm0, xmm3
+    mulsd xmm4, xmm4
+    addsd xmm1, xmm4
+    movapd xmm3, [rsp]
+    mulsd xmm3, xmm3
+    addsd xmm2, xmm3
+    inc ecx
+    cmp ecx, TD
+    jb .v
+    xorpd xmm3, xmm3
+    ucomisd xmm1, xmm3          ; a token nothing used
+    je .next
+    mulsd xmm1, xmm2
+    sqrtsd xmm1, xmm1
+    divsd xmm0, xmm1
+    movq rcx, xmm0
+    btr rcx, 63
+    movq xmm0, rcx
+    maxsd xmm5, xmm0
+.next:
+    add rax, TD * 4
+    add r8, TD * 4
+    inc edx
+    cmp edx, TV
+    jb .row
+    movsd xmm2, xmm5
+    movsd xmm0, [c_cos]
+    comisd xmm0, xmm5
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_radial]
+    call t_okf
+    add rsp, 40
+    ret
+
+; E x 50 and the layers' matrices x 25, in w0 and on the card
+louder:
+    mov rax, [w0]
+    mov edx, __?float32?__(50.0)
+    vmovd xmm1, edx
+    xor ecx, ecx
+.e:
+    vmulss xmm0, xmm1, [rax+rcx*4]
+    vmovss [rax+rcx*4], xmm0
+    inc rcx
+    cmp rcx, TV * TD
+    jb .e
+    mov rcx, [mdl+MD_LOFF]
+    mov edx, __?float32?__(25.0)
+    vmovd xmm1, edx
+.l:
+    vmulss xmm0, xmm1, [rax+rcx*4]
+    vmovss [rax+rcx*4], xmm0
+    inc rcx
+    cmp rcx, [mdl+MD_NDEC]
+    jb .l
+    sub rsp, 40
+    mov rcx, [d_params]
+    mov rdx, rax
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_up
+    add rsp, 40
+    ret
+
+; layer 0's input after a forward pass against the same norm done here
+t_enorm:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    sub rsp, 40
+    call loss
+    mov ecx, TM * TD * 4
+    call mem_alloc
+    mov rdi, rax
+    mov rcx, rax
+    mov rax, [lp]
+    mov rdx, [rax+LP_X]
+    mov r8d, TM * TD * 4
+    call gpu_down
+    xorpd xmm5, xmm5            ; worst
+    xor ebx, ebx                ; row
+.row:
+    mov eax, ebx                ; its token: m + m / T
+    xor edx, edx
+    mov ecx, TT
+    div ecx
+    add eax, ebx
+    mov rdx, [htok]
+    movzx eax, word [rdx+rax*2]
+    imul eax, eax, TD
+    mov rsi, [w0]
+    lea rsi, [rsi+rax*4]        ; x = E[tok]
+    xorpd xmm0, xmm0
+    xor ecx, ecx
+.s:
+    cvtss2sd xmm1, [rsi+rcx*4]
+    mulsd xmm1, xmm1
+    addsd xmm0, xmm1
+    inc ecx
+    cmp ecx, TD
+    jb .s
+    mov eax, TD
+    cvtsi2sd xmm1, eax
+    divsd xmm0, xmm1
+    addsd xmm0, [c_eeps]
+    sqrtsd xmm4, xmm0           ; 1/r
+    mov eax, ebx
+    imul eax, eax, TD
+    lea r12, [rdi+rax*4]
+    xor ecx, ecx
+.c:
+    cvtss2sd xmm0, [rsi+rcx*4]
+    divsd xmm0, xmm4            ; y
+    cvtss2sd xmm1, [r12+rcx*4]
+    subsd xmm1, xmm0
+    divsd xmm1, xmm0
+    movq rax, xmm1
+    btr rax, 63
+    movq xmm1, rax
+    ucomisd xmm5, xmm5
+    jp .nx
+    maxsd xmm5, xmm1
+.nx:
+    inc ecx
+    cmp ecx, TD
+    jb .c
+    inc ebx
+    cmp ebx, TM
+    jb .row
+    movsd xmm2, xmm5
+    movsd xmm0, [c_1em6y]
+    comisd xmm0, xmm5
+    seta cl
+    movzx ecx, cl
+    lea rdx, [m_y]
+    call t_okf
+    mov rcx, rdi
+    call mem_free
+    add rsp, 40
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; model_init with init_style=nano, tensor by tensor: rms, the uniform ones'
+; bound, the zeros. and the same seed gives the same weights
+section .rdata
+align 8
+c_s     dq 0.25                 ; sqrt(3 / 48)
+c_one_s dq 0.14433756729740643  ; its rms, s / sqrt(3)
+c_n1    dq 1.0
+c_n001  dq 0.001
+c_n002  dq 0.02
+c_5pc   dq 0.05
+c_near  dq 0.95
+m_ne    db "E is normal(0, 1) under the embed norm (rms)", 0
+m_nu    db "U is normal(0, 0.001) (rms)", 0
+m_nin   db "qkv and gate/up are uniform with rms sqrt(1/D)", 0
+m_nbnd  db "and reach sqrt(3/D) but never pass it", 0
+m_nz    db "the two projections are all zeros", 0
+m_n1    db "the norms are all ones", 0
+m_nsame db "the same seed again: the same weights", 0
+m_ne2   db "without the embed norm E is normal(0, 0.02) (rms)", 0
+section .text
+
+t_nano:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 32
+    mov dword [mdl_nano], 1
+    mov ecx, 7
+    call model_init
+    mov rcx, [w0]
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    xor ecx, ecx
+    mov edx, TV * TD
+    movsd xmm2, [c_n1]
+    lea r8, [m_ne]
+    call rmsis
+    mov ecx, TV * TD
+    mov edx, TV * TD
+    movsd xmm2, [c_n001]
+    lea r8, [m_nu]
+    call rmsis
+    mov r12, [mdl+MD_LOFF]
+    xor r13d, r13d              ; layer
+.layer:
+    mov rdi, [mdl+MD_QKV]
+    imul rdi, [mdl+MD_D]
+    call uni
+    mov rdi, [mdl+MD_QD]
+    imul rdi, [mdl+MD_D]
+    call zeros
+    mov rdi, [mdl+MD_F]
+    imul rdi, [mdl+MD_D]
+    add rdi, rdi
+    call uni
+    mov rdi, [mdl+MD_F]
+    imul rdi, [mdl+MD_D]
+    call zeros
+    inc r13
+    cmp r13, TL
+    jb .layer
+    xor ebx, ebx                ; norms that aren't 1
+    mov rax, [w0]
+    mov rcx, r12
+.n:
+    cmp dword [rax+rcx*4], __?float32?__(1.0)
+    setne dl
+    movzx edx, dl
+    add ebx, edx
+    inc rcx
+    cmp rcx, [mdl+MD_NP]
+    jb .n
+    test ebx, ebx
+    check z, "the norms are all ones"
+    mov ecx, 7
+    call model_init
+    mov rcx, [u]
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    mov rsi, [w0]
+    mov rdi, [u]
+    mov rcx, [mdl+MD_NP]
+    repe cmpsd
+    check e, "the same seed again: the same weights"
+    mov qword [mdl+MD_ENORM], 0
+    mov ecx, 7
+    call model_init
+    mov rcx, [w0]
+    mov rdx, [d_params]
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_down
+    xor ecx, ecx
+    mov edx, TV * TD
+    movsd xmm2, [c_n002]
+    lea r8, [m_ne2]
+    call rmsis
+    mov dword [mdl_nano], 0
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = offset, rdx = count: xmm0 = rms, xmm1 = the biggest magnitude, of w0
+rms:
+    mov rax, [w0]
+    lea rax, [rax+rcx*4]
+    xorpd xmm0, xmm0
+    xorpd xmm1, xmm1
+    xor ecx, ecx
+.v:
+    cvtss2sd xmm3, [rax+rcx*4]
+    movq r8, xmm3
+    btr r8, 63
+    movq xmm4, r8
+    maxsd xmm1, xmm4
+    mulsd xmm3, xmm3
+    addsd xmm0, xmm3
+    inc rcx
+    cmp rcx, rdx
+    jb .v
+    cvtsi2sd xmm3, rdx
+    divsd xmm0, xmm3
+    sqrtsd xmm0, xmm0
+    ret
+
+; rcx, rdx = a range, xmm2 = the rms it should have (within 5%), r8 = the name
+rmsis:
+    push rbx
+    sub rsp, 48
+    mov rbx, r8
+    movsd [rsp+32], xmm2
+    call rms
+    movsd xmm2, xmm0
+    divsd xmm0, [rsp+32]
+    subsd xmm0, [c_n1]
+    movq rax, xmm0
+    btr rax, 63
+    movq xmm0, rax
+    movsd xmm1, [c_5pc]
+    comisd xmm1, xmm0
+    seta cl
+    movzx ecx, cl
+    mov rdx, rbx
+    call t_okf
+    add rsp, 48
+    pop rbx
+    ret
+
+; rdi = how many at r12 (moves past them)
+uni:
+    sub rsp, 40
+    mov rcx, r12
+    mov rdx, rdi
+    movsd xmm2, [c_one_s]
+    lea r8, [m_nin]
+    call rmsis
+    mov rcx, r12
+    mov rdx, rdi
+    call rms
+    movsd xmm2, xmm1
+    movsd xmm0, [c_s]
+    comisd xmm0, xmm1
+    setae cl
+    mulsd xmm0, [c_near]
+    comisd xmm1, xmm0
+    seta al
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_nbnd]
+    call t_okf
+    add r12, rdi
+    add rsp, 40
+    ret
+
+zeros:
+    sub rsp, 40
+    mov rax, [w0]
+    lea rax, [rax+r12*4]
+    xor ecx, ecx
+    xor edx, edx
+.z:
+    or edx, [rax+rcx*4]
+    inc rcx
+    cmp rcx, rdi
+    jb .z
+    add r12, rdi
+    test edx, edx
+    check z, "the two projections are all zeros"
+    add rsp, 40
+    ret
 
 ; the gradient at w0 into g0, then every tensor against finite differences
 allfd:
@@ -189,8 +650,16 @@ allfd:
     lea r8, [n_emb]
     mov r9, -1
     call fdcheck
-    mov r12, [mdl+MD_V]
-    imul r12, [mdl+MD_D]        ; offset
+    cmp qword [mdl+MD_UNTIED], 0
+    je .nou
+    mov rdx, [mdl+MD_V]
+    imul rdx, [mdl+MD_D]
+    mov rcx, rdx
+    lea r8, [n_u]
+    mov r9, -1
+    call fdcheck
+.nou:
+    mov r12, [mdl+MD_LOFF]      ; offset
     xor r13d, r13d              ; layer
 .layer:
     cmp r13, TL
@@ -328,6 +797,7 @@ t_mask:
 
 section .rdata
 n_emb   db "embedding", 0
+n_u     db "output table", 0
 n_qkv   db "wqkv", 0
 n_o     db "wo", 0
 n_13    db "w1/w3", 0
@@ -370,7 +840,7 @@ fdcheck:
     movsd [rsp+32], xmm0        ; |g|
     ; the step: big enough that the loss moves ~2e-4 (tiny gradients, like the
     ; norm weights', would otherwise measure f32 rounding), at least 1e-3
-    movsd xmm1, [c_shift]
+    movsd xmm1, [shift]
     divsd xmm1, xmm0
     maxsd xmm1, [c_eps]
     movsd [eps], xmm1
@@ -613,20 +1083,21 @@ t_adam:
 .p:
     cmp rcx, [mdl+MD_NP]
     jae .pd
+    call hpof                   ; r8 = this element's settings
     cvtss2sd xmm0, [rbx+rcx*4]
     mulsd xmm0, [rsp+40]        ; g
     ; t = 1: mhat = g, vhat = g^2
     movapd xmm1, xmm0
     mulsd xmm1, xmm1
     sqrtsd xmm1, xmm1
-    addsd xmm1, [opt+OP_EPS]
+    addsd xmm1, [r8+OP_EPS]
     divsd xmm0, xmm1
-    mulsd xmm0, [opt+OP_LR]     ; the step
+    mulsd xmm0, [r8+OP_LR]      ; the step
     cvtss2sd xmm2, [rsi+rcx*4]  ; p
     cmp rcx, [mdl+MD_NDEC]
     jae .nodecay
-    movsd xmm3, [opt+OP_LR]
-    mulsd xmm3, [opt+OP_WD]
+    movsd xmm3, [r8+OP_LR]
+    mulsd xmm3, [r8+OP_WD]
     mulsd xmm3, xmm2
     subsd xmm2, xmm3
 .nodecay:
@@ -684,42 +1155,43 @@ t_adam:
 .q:
     cmp rcx, [mdl+MD_NP]
     jae .qd
+    call hpof
     cvtss2sd xmm0, [rbx+rcx*4]
     mulsd xmm0, [rsp+40]        ; g1
     cvtss2sd xmm1, [rsi+rcx*4]
     mulsd xmm1, [rsp+40]        ; g2
     movsd xmm2, [c_one]
-    subsd xmm2, [opt+OP_B1]     ; 1 - b1
+    subsd xmm2, [r8+OP_B1]      ; 1 - b1
     movapd xmm3, xmm0
-    mulsd xmm3, [opt+OP_B1]
+    mulsd xmm3, [r8+OP_B1]
     addsd xmm3, xmm1
     mulsd xmm3, xmm2            ; m
-    movsd xmm2, [opt+OP_B1]
+    movsd xmm2, [r8+OP_B1]
     mulsd xmm2, xmm2
     movsd xmm5, [c_one]
     subsd xmm5, xmm2
     divsd xmm3, xmm5            ; mhat
     mulsd xmm0, xmm0
     mulsd xmm1, xmm1
-    mulsd xmm0, [opt+OP_B2]
+    mulsd xmm0, [r8+OP_B2]
     addsd xmm0, xmm1
     movsd xmm2, [c_one]
-    subsd xmm2, [opt+OP_B2]
+    subsd xmm2, [r8+OP_B2]
     mulsd xmm0, xmm2            ; v
-    movsd xmm2, [opt+OP_B2]
+    movsd xmm2, [r8+OP_B2]
     mulsd xmm2, xmm2
     movsd xmm5, [c_one]
     subsd xmm5, xmm2
     divsd xmm0, xmm5
     sqrtsd xmm0, xmm0
-    addsd xmm0, [opt+OP_EPS]
+    addsd xmm0, [r8+OP_EPS]
     divsd xmm3, xmm0
-    mulsd xmm3, [opt+OP_LR]     ; the step
+    mulsd xmm3, [r8+OP_LR]      ; the step
     cvtss2sd xmm2, [rdx+rcx*4]
     cmp rcx, [mdl+MD_NDEC]
     jae .nodecay2
-    movsd xmm0, [opt+OP_LR]
-    mulsd xmm0, [opt+OP_WD]
+    movsd xmm0, [r8+OP_LR]
+    mulsd xmm0, [r8+OP_WD]
     mulsd xmm0, xmm2
     subsd xmm2, xmm0
 .nodecay2:
@@ -746,6 +1218,24 @@ t_adam:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; rcx = a param's index. r8 = the settings adam should use on it
+hpof:
+    lea r8, [opt]
+    cmp dword [mdl_tabs], 0
+    je .out
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    lea r8, [tabs+TB_E]
+    cmp rcx, rax
+    jb .out
+    lea r8, [tabs+TB_U]
+    add rax, rax
+    cmp rcx, rax
+    jb .out
+    lea r8, [opt]
+.out:
     ret
 
 ; keep training on the same batch, it should learn it by heart

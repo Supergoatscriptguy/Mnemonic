@@ -4,8 +4,11 @@ extern model_config, model_setup, model_init, model_cast, model_fwd, model_bwd, 
 extern model_zero, model_step, model_sort, model_loss, model_summary
 extern mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_fp8l, mdl_mxref, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad
 extern d_adm, d_adv, d_logits, d_loss, d_gn
+extern mn_steps, mn_nest, mn_beta, mn_ema, mn_beta0, mn_bsteps, mn_wd, mn_caut, mn_wdend
+extern mn_matlr, mn_mult, mn_total
 extern k_f2bf, mm_ref_f, mm_tc_f
 extern mdl_pick, model_rows, model_rows_size
+extern mdl_tabs, tabs, mdl_nano
 
 ; mdl: the config plus everything derived from it. all u64
 MD_L      equ 0
@@ -29,7 +32,16 @@ MD_ACTL   equ 136               ; activation bytes per layer
 MD_ROPE   equ 144               ; rope base (f64)
 MD_NAIVE  equ 152               ; 1 = allocate the naive attention scratch
 MD_FLOPS  equ 160               ; training flops per token at full context (f64)
-MD_SIZE   equ 168
+MD_LOFF   equ 168               ; where the layers start: after E, or after E and U
+MD_UNTIED equ 176               ; 1 = the output matrix is a table of its own (U)
+MD_ENORM  equ 184               ; 1 = the embedding's rows get normalized (needs untied)
+MD_SIZE   equ 192
+
+; adam settings for E and for U when they have their own (mdl_tabs), the step's
+; numbers. each half is laid out like the start of OP_*
+TB_E      equ 0                 ; lr, b1, b2, eps, wd (f64)
+TB_U      equ 40
+TB_SIZE   equ 80
 
 ; per layer pointers, lp + l*LP_SIZE. layer L is the final norm (X, XN1, RS1, N1, GN1)
 LP_WQKV   equ 0                 ; weights as the matmuls see them (bf16 copy, or f32 master)

@@ -52,6 +52,178 @@ done:
     ret;
 }
 
+// embed_norm=1: x[m] *= 1/sqrt(mean(x[m]^2) + 1e-5), in place on the f32 residual
+// stream, right after embed. one warp per row, 8 rows a block
+.visible .entry embed_norm(
+    .param .u64 px,
+    .param .u32 pm,
+    .param .u32 pd)
+{
+    .reg .pred  %p;
+    .reg .b32   %r<16>;
+    .reg .b64   %rd<8>;
+    .reg .f32   %f<8>;
+
+    ld.param.u32    %r1, [pm];
+    ld.param.u32    %r2, [pd];
+    mov.u32         %r4, %ctaid.x;
+    mov.u32         %r5, %tid.x;
+    shr.u32         %r6, %r5, 5;
+    and.b32         %r7, %r5, 31;
+    mad.lo.u32      %r8, %r4, 8, %r6;           // row
+    setp.ge.u32     %p, %r8, %r1;
+    @%p bra         done;
+    mul.lo.u32      %r9, %r8, %r2;
+    ld.param.u64    %rd1, [px];
+    mul.wide.u32    %rd2, %r9, 4;
+    add.u64         %rd3, %rd1, %rd2;           // x row
+    mov.f32         %f1, 0f00000000;
+    mov.u32         %r10, %r7;
+ss:
+    setp.ge.u32     %p, %r10, %r2;
+    @%p bra         ssdone;
+    mul.wide.u32    %rd4, %r10, 4;
+    add.u64         %rd4, %rd3, %rd4;
+    ld.global.f32   %f2, [%rd4];
+    fma.rn.f32      %f1, %f2, %f2, %f1;
+    add.u32         %r10, %r10, 32;
+    bra             ss;
+ssdone:
+    shfl.sync.bfly.b32 %f2, %f1, 16, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 8, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 4, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 2, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 1, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    cvt.rn.f32.u32  %f3, %r2;
+    div.rn.f32      %f4, %f1, %f3;
+    add.f32         %f4, %f4, 0f3727C5AC;       // 1e-5
+    sqrt.rn.f32     %f4, %f4;
+    rcp.rn.f32      %f5, %f4;                   // r
+    mov.u32         %r10, %r7;
+sc:
+    setp.ge.u32     %p, %r10, %r2;
+    @%p bra         done;
+    mul.wide.u32    %rd4, %r10, 4;
+    add.u64         %rd4, %rd3, %rd4;
+    ld.global.f32   %f2, [%rd4];
+    mul.f32         %f2, %f2, %f5;
+    st.global.f32   [%rd4], %f2;
+    add.u32         %r10, %r10, 32;
+    bra             sc;
+done:
+    ret;
+}
+
+// its backward, in place on the residual gradient: dx = r (dy - y mean(y dy)) with
+// y = x r. the row of x isn't kept anywhere, so it's read from E[tok] again
+.visible .entry embed_norm_bwd(
+    .param .u64 pdx,
+    .param .u64 pe,
+    .param .u64 ptok,
+    .param .u32 pm,
+    .param .u32 pt,
+    .param .u32 pd)
+{
+    .reg .pred  %p;
+    .reg .b32   %r<16>;
+    .reg .b64   %rd<16>;
+    .reg .f32   %f<12>;
+
+    ld.param.u32    %r1, [pm];
+    ld.param.u32    %r2, [pd];
+    ld.param.u32    %r3, [pt];
+    mov.u32         %r4, %ctaid.x;
+    mov.u32         %r5, %tid.x;
+    shr.u32         %r6, %r5, 5;
+    and.b32         %r7, %r5, 31;
+    mad.lo.u32      %r8, %r4, 8, %r6;           // row
+    setp.ge.u32     %p, %r8, %r1;
+    @%p bra         done;
+    div.u32         %r11, %r8, %r3;             // b
+    add.u32         %r12, %r8, %r11;
+    ld.param.u64    %rd1, [ptok];
+    mul.wide.u32    %rd2, %r12, 2;
+    add.u64         %rd2, %rd1, %rd2;
+    ld.global.u16   %r13, [%rd2];
+    and.b32         %r13, %r13, 0x7fff;
+    mul.lo.u32      %r14, %r13, %r2;
+    ld.param.u64    %rd3, [pe];
+    mul.wide.u32    %rd4, %r14, 4;
+    add.u64         %rd3, %rd3, %rd4;           // x = E[tok]
+    mul.lo.u32      %r9, %r8, %r2;
+    ld.param.u64    %rd5, [pdx];
+    mul.wide.u32    %rd6, %r9, 4;
+    add.u64         %rd5, %rd5, %rd6;           // the gradient's row
+
+    mov.f32         %f1, 0f00000000;            // sum x^2
+    mov.f32         %f6, 0f00000000;            // sum x dy
+    mov.u32         %r10, %r7;
+ss:
+    setp.ge.u32     %p, %r10, %r2;
+    @%p bra         ssdone;
+    mul.wide.u32    %rd7, %r10, 4;
+    add.u64         %rd8, %rd3, %rd7;
+    ld.global.f32   %f2, [%rd8];
+    add.u64         %rd9, %rd5, %rd7;
+    ld.global.f32   %f7, [%rd9];
+    fma.rn.f32      %f1, %f2, %f2, %f1;
+    fma.rn.f32      %f6, %f2, %f7, %f6;
+    add.u32         %r10, %r10, 32;
+    bra             ss;
+ssdone:
+    shfl.sync.bfly.b32 %f2, %f1, 16, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 8, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 4, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 2, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1, 1, 31, 0xffffffff;
+    add.f32         %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f6, 16, 31, 0xffffffff;
+    add.f32         %f6, %f6, %f2;
+    shfl.sync.bfly.b32 %f2, %f6, 8, 31, 0xffffffff;
+    add.f32         %f6, %f6, %f2;
+    shfl.sync.bfly.b32 %f2, %f6, 4, 31, 0xffffffff;
+    add.f32         %f6, %f6, %f2;
+    shfl.sync.bfly.b32 %f2, %f6, 2, 31, 0xffffffff;
+    add.f32         %f6, %f6, %f2;
+    shfl.sync.bfly.b32 %f2, %f6, 1, 31, 0xffffffff;
+    add.f32         %f6, %f6, %f2;
+    cvt.rn.f32.u32  %f3, %r2;
+    div.rn.f32      %f4, %f1, %f3;
+    add.f32         %f4, %f4, 0f3727C5AC;       // 1e-5
+    sqrt.rn.f32     %f4, %f4;
+    rcp.rn.f32      %f5, %f4;                   // r
+    // mean(y dy) = r sum(x dy) / D, and y mean(y dy) = x r * that
+    mul.f32         %f6, %f6, %f5;
+    div.rn.f32      %f6, %f6, %f3;
+    mul.f32         %f6, %f6, %f5;
+    mov.u32         %r10, %r7;
+dx:
+    setp.ge.u32     %p, %r10, %r2;
+    @%p bra         done;
+    mul.wide.u32    %rd7, %r10, 4;
+    add.u64         %rd8, %rd3, %rd7;
+    ld.global.f32   %f2, [%rd8];
+    add.u64         %rd9, %rd5, %rd7;
+    ld.global.f32   %f7, [%rd9];
+    mul.f32         %f8, %f2, %f6;
+    sub.f32         %f7, %f7, %f8;
+    mul.f32         %f7, %f7, %f5;
+    st.global.f32   [%rd9], %f7;
+    add.u32         %r10, %r10, 32;
+    bra             dx;
+done:
+    ret;
+}
+
 // dE[tok] += sum of dx over the rows that had that token. the cpu sorted the rows
 // by token (pos, grouped, ustart[u] .. ustart[u+1] for utok[u]), so every row of dE
 // has exactly one writer and the sum always goes in row order. one warp per token
@@ -1378,7 +1550,8 @@ done:
 // elementwise pieces around them
 
 // g = clip factor * pg, m = beta m + g (bf16 when pbf), and x = what gets
-// orthogonalized, g + beta m (nesterov) or just m, in f32
+// orthogonalized, g + beta m (nesterov) or just m, in f32. with pema m is a moving
+// average instead, beta m + (1-beta) g, and nesterov is g + beta (m - g)
 .visible .entry muon_mom(
     .param .u64 pg,
     .param .u64 pm,
@@ -1388,12 +1561,13 @@ done:
     .param .u32 pbf,
     .param .u32 pnest,
     .param .f32 pbeta,
-    .param .f32 pclip)
+    .param .f32 pclip,
+    .param .u32 pema)
 {
-    .reg .pred  %p, %pbf, %pnest;
+    .reg .pred  %p, %pbf, %pnest, %pema;
     .reg .b32   %r<12>;
     .reg .b64   %rd<12>;
-    .reg .f32   %f<10>;
+    .reg .f32   %f<12>;
     .reg .b16   %h;
 
     ld.param.u32    %r1, [pn];
@@ -1403,6 +1577,9 @@ done:
     setp.ne.u32     %pnest, %r2, 0;
     ld.param.f32    %f1, [pbeta];
     ld.param.f32    %f2, [pclip];
+    ld.param.u32    %r2, [pema];
+    setp.ne.u32     %pema, %r2, 0;
+    sub.rn.f32      %f9, 0f3F800000, %f1;       // 1 - beta
     // the same clip factor adamw computes
     mov.f32         %f3, 0f3F800000;
     setp.le.f32     %p, %f2, 0f00000000;
@@ -1433,7 +1610,9 @@ loop:
     @%pbf bra       mbf;
     add.u64         %rd7, %rd3, %rd5;
     ld.global.f32   %f6, [%rd7];
-    fma.rn.f32      %f7, %f1, %f6, %f5;
+    @!%pema fma.rn.f32 %f7, %f1, %f6, %f5;
+    @%pema mul.rn.f32 %f10, %f9, %f5;
+    @%pema fma.rn.f32 %f7, %f1, %f6, %f10;
     st.global.f32   [%rd7], %f7;
     bra             mdone;
 mbf:
@@ -1442,12 +1621,18 @@ mbf:
     ld.global.u16   %r8, [%rd7];
     shl.b32         %r8, %r8, 16;
     mov.b32         %f6, %r8;
-    fma.rn.f32      %f7, %f1, %f6, %f5;
+    @!%pema fma.rn.f32 %f7, %f1, %f6, %f5;
+    @%pema mul.rn.f32 %f10, %f9, %f5;
+    @%pema fma.rn.f32 %f7, %f1, %f6, %f10;
     cvt.rn.bf16.f32 %h, %f7;
     st.global.b16   [%rd7], %h;
 mdone:
     mov.f32         %f8, %f7;
-    @%pnest fma.rn.f32 %f8, %f1, %f7, %f5;
+    @!%pnest bra    mout;
+    @!%pema fma.rn.f32 %f8, %f1, %f7, %f5;
+    @%pema sub.rn.f32 %f11, %f7, %f5;
+    @%pema fma.rn.f32 %f8, %f1, %f11, %f5;
+mout:
     add.u64         %rd9, %rd4, %rd5;
     st.global.f32   [%rd9], %f8;
     add.u32         %r6, %r6, %r7;
@@ -1589,7 +1774,8 @@ done:
     ret;
 }
 
-// the step: decay, then p -= lr sc O. and the bf16 copy if there is one
+// the step: decay, then p -= lr sc O. and the bf16 copy if there is one. pcaut
+// decays only the weights whose sign O's agrees with (both read the old weight)
 .visible .entry muon_upd(
     .param .u64 pp,
     .param .u64 po,
@@ -1597,9 +1783,10 @@ done:
     .param .u32 pn,
     .param .f32 plr,
     .param .f32 psc,
-    .param .f32 pwd)
+    .param .f32 pwd,
+    .param .u32 pcaut)
 {
-    .reg .pred  %p, %pbf;
+    .reg .pred  %p, %pbf, %pcaut;
     .reg .b32   %r<10>;
     .reg .b64   %rd<12>;
     .reg .f32   %f<8>;
@@ -1609,6 +1796,8 @@ done:
     ld.param.f32    %f1, [plr];
     ld.param.f32    %f2, [psc];
     ld.param.f32    %f3, [pwd];
+    ld.param.u32    %r2, [pcaut];
+    setp.ne.u32     %pcaut, %r2, 0;
     mul.f32         %f3, %f1, %f3;
     neg.f32         %f3, %f3;                   // -lr wd
     mul.f32         %f2, %f1, %f2;
@@ -1634,7 +1823,13 @@ loop:
     mul.wide.u32    %rd6, %r6, 4;
     add.u64         %rd7, %rd1, %rd6;
     ld.global.f32   %f5, [%rd7];
+    @!%pcaut bra    decay;
+    mul.rn.f32      %f6, %f4, %f5;
+    setp.ge.f32     %p, %f6, 0f00000000;
+    @!%p bra        step;
+decay:
     fma.rn.f32      %f5, %f3, %f5, %f5;
+step:
     fma.rn.f32      %f5, %f2, %f4, %f5;
     st.global.f32   [%rd7], %f5;
     @!%pbf bra      next;

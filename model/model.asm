@@ -19,11 +19,17 @@ NSQ     equ 256                 ; blocks for the gradient norm
 IC_PTR  equ 0
 IC_STD  equ 8
 IC_SEED equ 16
+IC_KIND equ 24                  ; IK_*
+IK_NORMAL equ 0                 ; normal(0, std)
+IK_UNI    equ 1                 ; uniform(-std, std)
+IK_ZERO   equ 2
 
 
 section .rdata
 kn_embed   db "embed", 0
 kn_embedb  db "embed_bwd", 0
+kn_enorm   db "embed_norm", 0
+kn_enormb  db "embed_norm_bwd", 0
 kn_rms     db "rmsnorm", 0
 kn_rmsb    db "rmsnorm_bwd", 0
 kn_rmsdw   db "rms_dw", 0
@@ -67,6 +73,15 @@ ck_mscale  db "muon_scale", 0
 ck_mlr     db "muon_lr", 0
 ck_mnest   db "muon_nesterov", 0
 ck_msteps  db "muon_steps", 0
+ck_mema    db "muon_ema", 0
+ck_mbeta0  db "muon_beta0", 0
+ck_mbsteps db "muon_beta_steps", 0
+ck_mwd     db "muon_wd", 0
+ck_mcaut   db "muon_cautious", 0
+ck_mwdend  db "muon_wd_end", 0
+ck_matlr   db "matrix_lr", 0
+d_linear   db "linear", 0
+e_wdend    db "muon_wd_end can only be linear", 0
 ck_recomp  db "recompute", 0
 ck_layer   db "n_layer", 0
 ck_d       db "d_model", 0
@@ -81,6 +96,11 @@ ck_streams db "streams", 0
 ck_fp8     db "fp8", 0
 ck_fp8l    db "fp8_logits", 0
 ck_adam16  db "adam16", 0
+ck_untied  db "untied", 0
+ck_enorm   db "embed_norm", 0
+ck_style   db "init_style", 0
+e_style    db "init_style can only be nano", 0
+e_enorm    db "embed_norm=1 needs untied=1: a tied table would have its logits changed by it", 0
 e_heads    db "n_head has to be a multiple of n_kv_head, and d_model of n_head", 0
 e_fp8      db "fp8=1 needs the fast kernels", 0
 e_fp8l     db "fp8_logits=1 needs fp8=1", 0
@@ -90,11 +110,15 @@ e_fast     db "the fast kernels need head dim 64, ctx a multiple of 64, and d_mo
 align 8
 c_rope     dq 10000.0
 c_std      dq 0.02
+c_ustd     dq 0.001             ; U under init_style=nano
 c_one      dq 1.0
 c_two      dq 2.0
 c_three    dq 3.0
 c_mbeta    dq 0.95
 c_mscale   dq 0.2
+c_beta0    dq 0.85
+c_bsteps   dq 300.0
+c_zero     dq 0.0
 c_onef     dd 1.0
 ; newton-schulz x -> a x + b x^3 + c x^5 on the singular values (keller jordan's muon)
 c_ns_a     dd 3.4445
@@ -105,6 +129,13 @@ section .bss
 alignb 8
 global mdl, mdl_fast, mdl_streams, mdl_fp8, mdl_fp8l, mdl_mxref, mdl_adam16, mdl_bfall, mdl_muon, mdl_recomp, mdl_nv, vram, lp, d_params, d_bf, d_grad, d_adm, d_adv
 global d_logits, d_loss, d_gn, k_f2bf, mm_ref_f, mm_tc_f, mdl_pick
+global mdl_tabs, tabs, mdl_nano
+mdl_tabs   resd 1               ; 1 = E and U get their own adam launches, with tabs
+mdl_nano   resd 1               ; 1 = init_style=nano
+tabs       resb TB_SIZE
+d_gout     resq 1               ; the output matrix's gradient: dE's place, or dU's
+k_enorm    resq 1
+k_enormb   resq 1
 mdl_pick   resd 1               ; 1 = room for head_targets, set before model_setup
 cur_nc     resq 1               ; its MB_NC and MB_NK
 cur_nk     resq 1
@@ -135,6 +166,17 @@ mn_steps   resq 1               ; newton-schulz iterations
 mn_beta    resq 1               ; momentum
 mn_scale   resq 1               ; the update's rms, times sqrt(the long side)
 mn_lr      resq 1               ; on top of the schedule's lr
+; nanochat's way of running muon, each off unless asked for
+global mn_steps, mn_nest, mn_beta, mn_ema, mn_beta0, mn_bsteps, mn_wd, mn_caut, mn_wdend, mn_matlr, mn_mult, mn_total
+mn_ema     resd 1               ; momentum as a moving average, warming up from mn_beta0
+mn_caut    resd 1               ; decay only where the update and the weight agree in sign
+mn_wdend   resd 1               ; the matrices' decay falls linearly to 0 over mn_total steps
+mn_beta0   resq 1
+mn_bsteps  resq 1               ; f64
+mn_wd      resq 1               ; the matrices' own decay, 0 = wd like E
+mn_matlr   resq 1               ; 0 = lr * muon_lr * muon_scale sqrt(long side)
+mn_mult    resq 1               ; f64, the schedule's multiplier this step (bin\train sets it)
+mn_total   resq 1               ; steps in the run (same), 0 = unknown, no falling decay
 mb_lr      resd 1               ; this step's, f32 for the kernels
 mb_wd      resd 1
 mb_clip    resd 1
@@ -207,7 +249,7 @@ d_rope     resq 1
 d_s1       resq 1               ; naive attention scratch, B*H*T*T f32 each
 d_s2       resq 1
 d_attd     resq 1               ; flash backward: dy . y per query and head
-e_op       resq 1               ; the embedding as a matmul operand
+e_op       resq 1               ; the output matrix (E, or U) as a matmul operand
 vram       resq 1               ; bytes we allocated
 
 ; kernels
@@ -621,15 +663,15 @@ qcols:
     add rsp, 40
     ret
 
-; the fp8 copies of every layer's matrices, from the f32 masters. and of E under
-; fp8_logits: the same table, as the output matrix
+; the fp8 copies of every layer's matrices, from the f32 masters. and of the output
+; matrix (E, or U) under fp8_logits
 quantw:
     push rbx
     push rsi
     sub rsp, 40
     cmp dword [mdl_fp8l], 0
     je .layers
-    mov rcx, [d_bf]             ; E's operand pointer, offset 0
+    mov rcx, [e_op]
     mov rdx, [mdl+MD_V]
     mov r8, [mdl+MD_D]
     call quant1
@@ -785,8 +827,87 @@ model_config:
     xor edx, edx
     call cfg_int
     mov [mdl_recomp], eax
+    call muon_config
+    cfgi MD_UNTIED, ck_untied, 0
+    cfgi MD_ENORM, ck_enorm, 0
+    lea rcx, [ck_style]
+    xor edx, edx
+    call cfg_str
+    mov dword [mdl_nano], 0
+    test rax, rax
+    jz .style
+    cmp dword [rax], 'nano'
+    jne .badstyle
+    cmp byte [rax+4], 0
+    jne .badstyle
+    mov dword [mdl_nano], 1
+.style:
+    ; the header flags are compared as 0 or 1
+    xor eax, eax
+    cmp qword [mdl+MD_UNTIED], 0
+    setne al
+    mov [mdl+MD_UNTIED], rax
+    xor eax, eax
+    cmp qword [mdl+MD_ENORM], 0
+    setne al
+    mov [mdl+MD_ENORM], rax
     add rsp, 40
     ret
+.badstyle:
+    lea rcx, [e_style]
+    call fatal
+
+; muon_ema, muon_wd and friends. a routine of its own so model_config only gains a call
+muon_config:
+    sub rsp, 40
+    lea rcx, [ck_mema]
+    xor edx, edx
+    call cfg_int
+    mov [mn_ema], eax
+    lea rcx, [ck_mbeta0]
+    movsd xmm1, [c_beta0]
+    call cfg_float
+    movsd [mn_beta0], xmm0
+    lea rcx, [ck_mbsteps]
+    movsd xmm1, [c_bsteps]
+    call cfg_float
+    movsd [mn_bsteps], xmm0
+    lea rcx, [ck_mwd]
+    movsd xmm1, [c_zero]
+    call cfg_float
+    movsd [mn_wd], xmm0
+    lea rcx, [ck_mcaut]
+    xor edx, edx
+    call cfg_int
+    mov [mn_caut], eax
+    lea rcx, [ck_matlr]
+    movsd xmm1, [c_zero]
+    call cfg_float
+    movsd [mn_matlr], xmm0
+    mov rax, [c_one]
+    mov [mn_mult], rax
+    mov dword [mn_wdend], 0
+    lea rcx, [ck_mwdend]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz .done
+    lea rdx, [d_linear]
+.c:
+    mov cl, [rax]
+    cmp cl, [rdx]
+    jne .bad
+    inc rax
+    inc rdx
+    test cl, cl
+    jnz .c
+    mov dword [mn_wdend], 1
+.done:
+    add rsp, 40
+    ret
+.bad:
+    lea rcx, [e_wdend]
+    call fatal
 
 ; rcx = module ptx, rdx = its end, r8 = list of (name, slot) pairs ending in 0
 getfuncs:
@@ -821,7 +942,7 @@ fl_ops  dq kn_embed, k_embed, kn_embedb, k_embedb, kn_rms, k_rms, kn_rmsb, k_rms
         dq kn_sumsq, k_sumsq
         dq kn_split, k_splitsum, kn_mmom, k_mmom, kn_munit, k_munit, kn_mt, k_mt
         dq kn_max, k_max, kn_mupd, k_mupd, kn_rowpick, k_rowpick, kn_rowput, k_rowput
-        dq kn_rowadd, k_rowadd, 0
+        dq kn_rowadd, k_rowadd, kn_enorm, k_enorm, kn_enormb, k_enormb, 0
 fl_attn dq kn_attdot, k_attdot, kn_attsm, k_attsm, kn_attmix, k_attmix
         dq kn_attds, k_attds, kn_attdkv, k_attdkv
         dq kn_ffwd, k_ffwd, kn_attnd, k_attnd, kn_fdq, k_fdq, kn_fdkv, k_fdkv, 0
@@ -924,7 +1045,7 @@ model_setup:
     cvtsd2ss xmm1, xmm1
     movd [scale], xmm1
 
-    ; parameters: E, then each layer's matrices, then all the norm weights
+    ; parameters: E, (U,) then each layer's matrices, then all the norm weights
     mov rbx, [mdl+MD_D]
     mov rax, [mdl+MD_QKV]
     imul rax, rbx
@@ -939,6 +1060,15 @@ model_setup:
     imul rax, [mdl+MD_L]
     mov rcx, [mdl+MD_V]
     imul rcx, rbx
+    cmp qword [mdl+MD_UNTIED], 0
+    je .tied
+    add rcx, rcx
+    jmp .loff
+.tied:
+    cmp qword [mdl+MD_ENORM], 0
+    jne .badnorm
+.loff:
+    mov [mdl+MD_LOFF], rcx
     add rax, rcx
     mov [mdl+MD_NDEC], rax
     mov rcx, [mdl+MD_L]
@@ -1007,15 +1137,14 @@ model_setup:
     lea rcx, [rbx*4]
     call dalloc
     mov [d_params], rax
-    ; the bf16 copy. under fp8 only E needs one (it's first), the layers have
-    ; their fp8 copies and the norms read the f32 masters
+    ; the bf16 copy. under fp8 only the tables need one (they're first), the layers
+    ; have their fp8 copies and the norms read the f32 masters
     mov [d_bfn], rbx
     cmp dword [mdl_fp8], 0
     je .bf
     cmp dword [mdl_bfall], 0
     jne .bf
-    mov rax, [mdl+MD_V]
-    imul rax, [mdl+MD_D]
+    mov rax, [mdl+MD_LOFF]
     mov [d_bfn], rax
 .bf:
     mov rcx, [d_bfn]
@@ -1026,12 +1155,11 @@ model_setup:
     call dalloc
     mov [d_grad], rax
     ; adam's moments: f32, or bf16 with v right after m. the matrices muon steps
-    ; only need m (their momentum), so v is just E's and the norms'
+    ; only need m (their momentum), so v is just the tables' and the norms'
     mov rax, rbx
     cmp dword [mdl_muon], 0
     je .nv
-    mov rax, [mdl+MD_V]
-    imul rax, [mdl+MD_D]
+    mov rax, [mdl+MD_LOFF]
     add rax, rbx
     sub rax, [mdl+MD_NDEC]
 .nv:
@@ -1325,8 +1453,7 @@ model_setup:
     call mem_alloc
     mov [lp], rax
     mov rdi, rax
-    mov rax, [mdl+MD_V]
-    imul rax, [mdl+MD_D]
+    mov rax, [mdl+MD_LOFF]
     mov r12, rax                ; matrix params so far
     mov rax, [mdl+MD_NDEC]
     mov r13, rax                ; norm params so far
@@ -1392,12 +1519,23 @@ model_setup:
     inc r15
     jmp .lp
 .lpdone:
-    ; the embedding as a matmul operand
+    ; the output matrix as a matmul operand, and where its gradient goes
+    xor ecx, ecx
+    cmp qword [mdl+MD_UNTIED], 0
+    je .uoff
+    mov rcx, [mdl+MD_V]
+    imul rcx, [mdl+MD_D]        ; U comes after E
+.uoff:
+    mov rax, [d_grad]
+    lea rax, [rax+rcx*4]
+    mov [d_gout], rax
+    imul rcx, [mdl+MD_ES]
     mov rax, [d_params]
     cmp qword [mdl+MD_ES], 2
     jne .eop
     mov rax, [d_bf]
 .eop:
+    add rax, rcx
     mov [e_op], rax
 
     ; the second stream (non-blocking, so it doesn't sync with stream 0 behind our
@@ -1431,6 +1569,9 @@ model_setup:
 .badfast:
     lea rcx, [e_fast]
     call fatal
+.badnorm:
+    lea rcx, [e_enorm]
+    call fatal
 
 ; rcx = param offset, rdx = LP slot, rdi = this layer's entry. the matmul operand
 ; (bf16 copy, or the f32 master for the f32 path) and the gradient. keeps rcx
@@ -1450,6 +1591,8 @@ wptr:
 
 section .bss
 offs    resq LP_SIZE / 8
+in_kind resd 1                  ; model_init's IK_* for qkv and w13
+out_kind resd 1                 ; and for wo and w2
 section .text
 
 ; cos/sin table for rope: [t][i] = (cos, sin) of t * base^(-2i/hd), in f64 then f32
@@ -1520,8 +1663,9 @@ rope_table:
     pop rbx
     ret
 
-; rcx = ctx (IC_*), rdx = start, r8 = end. normal(0, std) per element, from a
-; stream seeded by the element's index, so it doesn't matter who does which chunk
+; rcx = ctx (IC_*), rdx = start, r8 = end. normal(0, std) per element (or what
+; IC_KIND says), from a stream seeded by the chunk's first index, so it doesn't
+; matter who does which chunk
 init_chunk:
     push rbx
     push rsi
@@ -1537,9 +1681,21 @@ init_chunk:
 .l:
     cmp rsi, rdi
     jae .done
+    xorpd xmm0, xmm0
+    cmp dword [rbx+IC_KIND], IK_ZERO
+    je .put
     lea rcx, [rsp+32]
+    cmp dword [rbx+IC_KIND], IK_UNI
+    je .uni
     call rng_normal
+    jmp .scale
+.uni:
+    call rng_float              ; [0, 1) -> [-1, 1)
+    addsd xmm0, xmm0
+    subsd xmm0, [c_one]
+.scale:
     mulsd xmm0, [rbx+IC_STD]
+.put:
     cvtsd2ss xmm0, xmm0
     mov rax, [rbx+IC_PTR]
     movss [rax+rsi*4], xmm0
@@ -1552,9 +1708,10 @@ init_chunk:
     pop rbx
     ret
 
-; rcx = host params, rdx = offset, r8 = count, xmm0 = std, r9 = seed
+; rcx = host params, rdx = offset, r8 = count, xmm0 = std, r9 = seed, eax = IK_*
 init_range:
     sub rsp, 72
+    mov [rsp+32+IC_KIND], eax
     lea rax, [rcx+rdx*4]
     mov [rsp+32], rax
     movsd [rsp+40], xmm0
@@ -1570,7 +1727,10 @@ init_range:
     ret
 
 ; rcx = seed. fresh weights: normal(0, 0.02), the two projections into the
-; residual stream scaled down by sqrt(2L), norms at 1. then onto the gpu
+; residual stream scaled down by sqrt(2L), norms at 1. then onto the gpu.
+; init_style=nano (nanochat's): E normal(0, 1) with the embed norm behind it (0.02
+; without), U normal(0, 0.001), the matrices that read the stream uniform with
+; sqrt(3/D) as the bound, the two projections zero
 global model_init
 model_init:
     push rbx
@@ -1590,16 +1750,52 @@ model_init:
     movsd xmm1, [c_std]
     divsd xmm1, xmm0
     movsd [rsp+32], xmm1        ; residual std
-
+    ; the matrices that read the stream (qkv, w13) get [rsp+40], the two that write
+    ; to it (wo, w2) [rsp+32]
+    movsd xmm0, [c_std]
+    movsd [rsp+40], xmm0
+    mov dword [in_kind], IK_NORMAL
+    mov dword [out_kind], IK_NORMAL
+    cmp dword [mdl_nano], 0
+    je .e
+    movsd xmm0, [c_three]
+    cvtsi2sd xmm1, qword [mdl+MD_D]
+    divsd xmm0, xmm1
+    sqrtsd xmm0, xmm0
+    movsd [rsp+40], xmm0
+    mov dword [in_kind], IK_UNI
+    mov dword [out_kind], IK_ZERO
+.e:
     mov rcx, rbx
     xor edx, edx
     mov r8, [mdl+MD_V]
     imul r8, [mdl+MD_D]
     movsd xmm0, [c_std]
+    cmp dword [mdl_nano], 0
+    je .estd
+    cmp qword [mdl+MD_ENORM], 0
+    je .estd
+    movsd xmm0, [c_one]
+.estd:
     mov r9, r13
+    mov eax, IK_NORMAL
     call init_range
-    mov r12, [mdl+MD_V]
-    imul r12, [mdl+MD_D]        ; offset
+    cmp qword [mdl+MD_UNTIED], 0
+    je .u
+    mov rdx, [mdl+MD_V]
+    imul rdx, [mdl+MD_D]
+    mov r8, rdx
+    mov rcx, rbx
+    movsd xmm0, [c_std]
+    cmp dword [mdl_nano], 0
+    je .ustd
+    movsd xmm0, [c_ustd]
+.ustd:
+    mov r9, r13
+    mov eax, IK_NORMAL
+    call init_range
+.u:
+    mov r12, [mdl+MD_LOFF]      ; offset
     xor esi, esi
 .layer:
     cmp rsi, [mdl+MD_L]
@@ -1609,8 +1805,9 @@ model_init:
     mov rcx, rbx
     mov rdx, r12
     mov r8, rdi
-    movsd xmm0, [c_std]
+    movsd xmm0, [rsp+40]
     mov r9, r13
+    mov eax, [in_kind]
     call init_range
     add r12, rdi
     mov rdi, [mdl+MD_QD]
@@ -1620,6 +1817,7 @@ model_init:
     mov r8, rdi
     movsd xmm0, [rsp+32]
     mov r9, r13
+    mov eax, [out_kind]
     call init_range
     add r12, rdi
     mov rdi, [mdl+MD_F]
@@ -1628,8 +1826,9 @@ model_init:
     mov rcx, rbx
     mov rdx, r12
     mov r8, rdi
-    movsd xmm0, [c_std]
+    movsd xmm0, [rsp+40]
     mov r9, r13
+    mov eax, [in_kind]
     call init_range
     add r12, rdi
     mov rdi, [mdl+MD_F]
@@ -1639,6 +1838,7 @@ model_init:
     mov r8, rdi
     movsd xmm0, [rsp+32]
     mov r9, r13
+    mov eax, [out_kind]
     call init_range
     add r12, rdi
     inc rsi
@@ -2127,6 +2327,15 @@ model_fwd:
     mov rcx, [cur_m]
     imul rcx, [mdl+MD_D]
     call lin
+    cmp qword [mdl+MD_ENORM], 0
+    je .embedded
+    KF k_enorm
+    karg 0, [rsi+LP_X]
+    karg 1, [cur_m]
+    karg 2, [mdl+MD_D]
+    mov rcx, [cur_m]
+    call rows8
+.embedded:
 
     xor r13d, r13d
 .layer:
@@ -2264,7 +2473,8 @@ model_bwd:
     mov r14, [mdl+MD_F]
     add r14, r14                ; 2F
 
-    ; logits = xnf E^T. dE only needs dlogits, from the forward
+    ; logits = xnf E^T (U^T when untied). its gradient only needs dlogits, from
+    ; the forward
     call fork
     lea rcx, [ev_dxn]
     call waitfor
@@ -2295,7 +2505,7 @@ model_bwd:
     call lin
 .de:
     call on2
-    MM [d_dlogits], [cur_xo], r12, r12, [mdl+MD_V], [mdl+MD_D], [cur_mo], MM_TA|MM_TB|MM_XL
+    MM [d_dlogits], [cur_xo], [d_gout], [d_gout], [mdl+MD_V], [mdl+MD_D], [cur_mo], MM_TA|MM_TB|MM_XL
     lea rcx, [ev_end]
     call back
     call fork
@@ -2398,9 +2608,22 @@ model_bwd:
     jmp .layer
 
 .embed:
-    ; both streams add into dE, and the next forward overwrites what s2 reads,
-    ; so everything on s2 has to be done here
+    ; both streams add into dE (s2 writes dU instead when untied), and the next
+    ; forward overwrites what s2 reads, so everything on s2 has to be done here
     call join
+    cmp qword [mdl+MD_ENORM], 0
+    je .dembed
+    ; dres is the gradient after the norm, turn it into the one before
+    KF k_enormb
+    karg 0, [d_dres]
+    karg 1, [d_params]
+    karg 2, [rbx+MB_TOK]
+    karg 3, [cur_m]
+    karg 4, [cur_t]
+    karg 5, [mdl+MD_D]
+    mov rcx, [cur_m]
+    call rows8
+.dembed:
     KF k_embedb
     karg 0, r12
     karg 1, [d_dres]
@@ -2494,6 +2717,11 @@ model_step:
     movsd xmm0, [c_one]
     divsd xmm0, xmm1
     f32arg 14, xmm0
+    cmp dword [mdl_tabs], 0
+    je .one
+    call tab_step               ; rbx = settings, rsi = the step
+    jmp .quant
+.one:
     cmp dword [mdl_muon], 0
     jne .hybrid
     mov rax, [d_bfn]
@@ -2544,9 +2772,8 @@ model_step:
     pop rbx
     ret
 .hybrid:
-    ; adam for E (decayed) and the norm weights (not), muon for every layer matrix
-    mov rax, [mdl+MD_V]
-    imul rax, [mdl+MD_D]
+    ; adam for E and U (decayed) and the norm weights (not), muon for every layer matrix
+    mov rax, [mdl+MD_LOFF]
     mov [kl+KL_ARGS+48], rax
     mov [kl+KL_ARGS+56], rax
     mov ecx, 1 << 20
@@ -2566,9 +2793,8 @@ model_step:
     mov rax, [d_adm]
     add rax, rdx
     mov [kl+KL_ARGS+16], rax
-    ; v is compact here: the norms' comes right after E's
-    mov rax, [mdl+MD_V]
-    imul rax, [mdl+MD_D]
+    ; v is compact here: the norms' comes right after the tables'
+    mov rax, [mdl+MD_LOFF]
     mov r9d, 4
     cmp dword [mdl_adam16], 0
     je .hv
@@ -2594,7 +2820,126 @@ model_step:
     call muon_layers            ; rbx = settings
     jmp .quant
 
-; rbx = settings. a muon step for every layer matrix
+; mdl_tabs: adam's one launch becomes three or four, E and U with their own
+; settings (tabs, a bias correction each) and the rest with the run's. kl still
+; holds model_step's arguments. rbx = settings, rsi = step
+tab_step:
+    sub rsp, 40
+    lea rcx, [tabs+TB_E]
+    call adam_hp
+    mov rdx, [mdl+MD_V]
+    imul rdx, [mdl+MD_D]
+    xor ecx, ecx
+    mov r8, rdx                 ; "decayed": wd is 0 when the table has its own rate
+    xor r9d, r9d
+    call adam_range
+    lea rcx, [tabs+TB_U]
+    call adam_hp
+    mov rdx, [mdl+MD_V]
+    imul rdx, [mdl+MD_D]
+    mov rcx, rdx
+    mov r8, rdx
+    mov r9, rdx
+    call adam_range
+    mov rcx, rbx                ; OP_* starts the same way
+    call adam_hp
+    cmp dword [mdl_muon], 0
+    jne .muon
+    ; the layers (decayed) and the norms
+    mov rcx, [mdl+MD_LOFF]
+    mov rdx, [mdl+MD_NP]
+    sub rdx, rcx
+    mov r8, [mdl+MD_NDEC]
+    sub r8, rcx
+    mov r9, rcx
+    call adam_range
+    add rsp, 40
+    ret
+.muon:
+    ; just the norms, their v right after U's
+    mov rcx, [mdl+MD_NDEC]
+    mov rdx, [mdl+MD_NP]
+    sub rdx, rcx
+    xor r8d, r8d
+    mov r9, [mdl+MD_LOFF]
+    call adam_range
+    call muon_layers
+    add rsp, 40
+    ret
+
+; rcx = lr, b1, b2, eps, wd (f64), rsi = step: into adamw's args
+adam_hp:
+    push rdi
+    sub rsp, 32
+    mov rdi, rcx
+    f32arg 8, [rdi+OP_LR]
+    f32arg 9, [rdi+OP_B1]
+    f32arg 10, [rdi+OP_B2]
+    f32arg 11, [rdi+OP_EPS]
+    f32arg 12, [rdi+OP_WD]
+    movsd xmm0, [rdi+OP_B1]
+    call bias
+    f32arg 13, xmm0
+    movsd xmm0, [rdi+OP_B2]
+    call bias
+    f32arg 14, xmm0
+    add rsp, 32
+    pop rdi
+    ret
+
+; xmm0 = beta, rsi = step. xmm0 = 1/(1 - beta^t)
+bias:
+    sub rsp, 40
+    call math_log
+    cvtsi2sd xmm1, rsi
+    mulsd xmm0, xmm1
+    call math_exp
+    movsd xmm1, [c_one]
+    subsd xmm1, xmm0
+    movsd xmm0, [c_one]
+    divsd xmm0, xmm1
+    add rsp, 40
+    ret
+
+; adamw over params [rcx, rcx + rdx), the first r8 of them decayed. r9 = where
+; their v starts (muon's v is compact)
+adam_range:
+    sub rsp, 40
+    mov [kl+KL_ARGS+48], rdx
+    mov [kl+KL_ARGS+56], r8
+    mov rax, [d_params]
+    lea rax, [rax+rcx*4]
+    mov [kl+KL_ARGS], rax
+    mov rax, [d_grad]
+    lea rax, [rax+rcx*4]
+    mov [kl+KL_ARGS+8], rax
+    mov r10d, 4                 ; bytes a moment
+    cmp dword [mdl_adam16], 0
+    je .m
+    mov r10d, 2
+.m:
+    mov rax, rcx
+    imul rax, r10
+    add rax, [d_adm]
+    mov [kl+KL_ARGS+16], rax
+    imul r9, r10
+    add r9, [d_adv]
+    mov [kl+KL_ARGS+24], r9
+    xor eax, eax                ; no bf16 copy, unless these have one
+    add rdx, rcx
+    cmp rdx, [d_bfn]
+    ja .b
+    mov rax, [d_bf]
+    lea rax, [rax+rcx*2]
+.b:
+    mov [kl+KL_ARGS+32], rax
+    mov ecx, 1 << 20
+    call lin
+    add rsp, 40
+    ret
+
+; rbx = settings, rsi = model_step's step number (from 1). a muon step for every
+; layer matrix
 muon_layers:
     push rbx
     push rsi
@@ -2604,14 +2949,47 @@ muon_layers:
     mulsd xmm0, [mn_lr]
     cvtsd2ss xmm0, xmm0
     movd [mb_lr], xmm0
-    cvtsd2ss xmm0, [rbx+OP_WD]
-    movd [mb_wd], xmm0
     cvtsd2ss xmm0, [rbx+OP_CLIP]
     movd [mb_clip], xmm0
-    cvtsd2ss xmm0, [mn_beta]
+    ; the schedules count steps from 0
+    lea rax, [rsi-1]
+    cvtsi2sd xmm2, rax
+    ; momentum: from beta0 up to beta over the first bsteps
+    movsd xmm0, [mn_beta]
+    cmp dword [mn_ema], 0
+    je .beta
+    movsd xmm1, [mn_bsteps]
+    comisd xmm2, xmm1
+    jae .beta                   ; also bsteps = 0
+    movapd xmm3, xmm2
+    divsd xmm3, xmm1
+    subsd xmm0, [mn_beta0]
+    mulsd xmm0, xmm3
+    addsd xmm0, [mn_beta0]
+.beta:
+    cvtsd2ss xmm0, xmm0
     movd [mb_beta], xmm0
-    mov rsi, [mdl+MD_V]
-    imul rsi, [mdl+MD_D]        ; layer 0's param offset
+    ; decay: muon_wd, or wd like everything else
+    movsd xmm0, [mn_wd]
+    xorpd xmm1, xmm1
+    ucomisd xmm0, xmm1
+    jne .own
+    movsd xmm0, [rbx+OP_WD]
+.own:
+    cmp dword [mn_wdend], 0
+    je .wd
+    cmp qword [mn_total], 0
+    je .wd
+    cvtsi2sd xmm3, qword [mn_total]
+    divsd xmm2, xmm3
+    movsd xmm3, [c_one]
+    subsd xmm3, xmm2
+    maxsd xmm3, xmm1
+    mulsd xmm0, xmm3
+.wd:
+    cvtsd2ss xmm0, xmm0
+    movd [mb_wd], xmm0
+    mov rsi, [mdl+MD_LOFF]      ; layer 0's param offset
     xor edi, edi
 .l:
     cmp rdi, [mdl+MD_L]
@@ -2681,8 +3059,9 @@ muon_layers:
     pop rbx
     ret
 
-; rcx = param offset, rdx = rows, r8 = cols. one matrix's muon step: momentum,
-; newton-schulz on the gram matrix of its short side to orthogonalize it, apply.
+; rcx = param offset, rdx = rows (the outputs), r8 = cols. one matrix's muon step:
+; momentum, newton-schulz on the gram matrix of its short side to orthogonalize it,
+; apply.
 ; X stays in W's own layout the whole way, only the matmul flags differ
 muon_block:
     push rbx
@@ -2728,6 +3107,8 @@ muon_block:
     karg 6, rax
     kargf 7, [mb_beta]
     kargf 8, [mb_clip]
+    mov eax, [mn_ema]
+    karg 9, rax
     mov rcx, [rsp+32]
     call spread
     ; X = x / |x|
@@ -2804,7 +3185,7 @@ muon_block:
     inc qword [rsp+40]
     jmp .it
 .upd:
-    ; W -= lr (scale sqrt(long side) X + wd W)
+    ; W -= lr (scale X + wd W), the decay maybe only where X and W agree
     KF k_mupd
     mov rax, [d_params]
     lea rax, [rax+rbx*4]
@@ -2819,13 +3200,34 @@ muon_block:
 .nobf:
     mov [kl+KL_ARGS+16], rax
     karg 3, [rsp+32]
+    xorpd xmm0, xmm0
+    ucomisd xmm0, [mn_matlr]
+    jne .theirs
     kargf 4, [mb_lr]
     cvtsi2sd xmm0, r15
     sqrtsd xmm0, xmm0
     mulsd xmm0, [mn_scale]
     cvtsd2ss xmm0, xmm0
     movd [kl+KL_ARGS+40], xmm0
+    jmp .decay
+.theirs:
+    ; matrix_lr * the schedule * sqrt(max(1, rows/cols)), and X as it is
+    cvtsi2sd xmm0, r12
+    cvtsi2sd xmm1, r13
+    divsd xmm0, xmm1
+    maxsd xmm0, [c_one]
+    sqrtsd xmm0, xmm0
+    movsd xmm1, [mn_matlr]
+    mulsd xmm1, [mn_mult]
+    mulsd xmm0, xmm1
+    cvtsd2ss xmm0, xmm0
+    movd [kl+KL_ARGS+32], xmm0
+    mov eax, [c_onef]
+    mov [kl+KL_ARGS+40], eax
+.decay:
     kargf 6, [mb_wd]
+    mov eax, [mn_caut]
+    karg 7, rax
     mov rcx, [rsp+32]
     call spread
     add rsp, 48
@@ -3157,6 +3559,17 @@ model_summary:
     mov rcx, [mdl+MD_V]
     imul rcx, [mdl+MD_D]
     call pcount
+    cmp qword [mdl+MD_UNTIED], 0
+    je .tied
+    say ", output table "
+    mov rcx, [mdl+MD_V]
+    imul rcx, [mdl+MD_D]
+    call pcount
+.tied:
+    cmp qword [mdl+MD_ENORM], 0
+    je .nonorm
+    say ", embed norm"
+.nonorm:
     say ", per layer "
     mov rcx, [mdl+MD_LSIZE]
     mov rax, [mdl+MD_D]

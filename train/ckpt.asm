@@ -23,12 +23,17 @@ section .rdata
 e_write db "couldn't write the checkpoint (disk full?)", 0
 e_read  db "couldn't read the checkpoint", 0
 e_shape db "that checkpoint is for a different model shape", 0
+e_untied db "that checkpoint was written with another untied= setting, go on with its own (init= can also go from a tied one into untied=1)", 0
+e_enorm db "that checkpoint was written with another embed_norm= setting, go on with its own", 0
 e_snap  db "save_bg=1 keeps a second copy of the weights and adam's state in memory and there isn't room. free some, or leave save_bg off", 0
 
 section .bss
 alignb 8
 global ck_anyctx
 ck_anyctx resd 1                ; 1 = take a checkpoint trained at another ctx
+global ck_init
+ck_init   resd 1                ; 1 = only the weights are wanted (init=)
+tiedin    resq 1                ; E's size while a tied checkpoint goes into an untied model
 stage   resq 1                  ; host copy of one parameter-sized array
 ; the background save. all of it belongs to the writer while bg_thread is set
 bg_thread resq 1
@@ -158,10 +163,9 @@ ck_save:
     shl r8, 1
 .vd:
     call gpu_down
-    mov r9, [mdl+MD_V]
-    imul r9, [mdl+MD_D]         ; E's count
+    mov r9, [mdl+MD_LOFF]       ; the tables' count
     mov rcx, [mdl+MD_NP]
-    sub rcx, [mdl+MD_NDEC]      ; norms: compact [E, nv) to [NDEC, NP)
+    sub rcx, [mdl+MD_NDEC]      ; norms: compact [loff, nv) to [NDEC, NP)
 .vn:
     dec rcx
     js .ve
@@ -171,7 +175,7 @@ ck_save:
     add rdx, rcx
     mov [rdi+rdx*4], eax
     jmp .vn
-.ve:                            ; E widens in place, back to front
+.ve:                            ; the tables widen in place, back to front
     mov rcx, r9
 .vel:
     dec rcx
@@ -457,9 +461,8 @@ writer:
     cmp eax, 1
     jne .shut
     jmp .flush
-.muon:                          ; E's v, zeros for the matrices, then the norms'
-    mov rsi, [mdl+MD_V]
-    imul rsi, [mdl+MD_D]
+.muon:                          ; the tables' v, zeros for the matrices, then the norms'
+    mov rsi, [mdl+MD_LOFF]
     mov rcx, [snap_v]
     mov rdx, rsi
     mov r8d, [mdl_adam16]
@@ -624,6 +627,24 @@ ck_load:
     mov rax, CK_MAGIC_V
     cmp [r12+CK_MAGIC], rax
     jne .bad
+    mov rax, [r12+CK_ENORM]
+    cmp rax, [mdl+MD_ENORM]
+    jne .wrongnorm
+    mov qword [tiedin], 0
+    mov rax, [r12+CK_UNTIED]
+    cmp rax, [mdl+MD_UNTIED]
+    je .tables
+    ; only init= from tied into untied: the file is one table short, and the
+    ; shape check below should see the model it fills
+    test rax, rax
+    jnz .wrongtab
+    cmp dword [ck_init], 0
+    je .wrongtab
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    mov [tiedin], rax
+    add [r12+CK_NP], rax
+.tables:
     ; same shape?
     lea rsi, [shape]
 .s:
@@ -647,6 +668,11 @@ ck_load:
 .anyctx:
     call staging
     mov rdi, rax
+    cmp qword [tiedin], 0
+    je .full
+    call .tied                  ; no moments: init= starts adam over
+    jmp .closed
+.full:
     lea rsi, [d_params]
     call .arr
     lea rsi, [d_adm]
@@ -680,6 +706,47 @@ ck_load:
     cmp rax, rcx
     jne .bad
     mov rcx, [rsi]
+    mov rdx, rdi
+    mov r8, [mdl+MD_NP]
+    shl r8, 2
+    call gpu_up
+    add rsp, 40
+    ret
+.tied:                          ; E, then everything after it moved up past U = E
+    sub rsp, 40
+    mov rcx, rbx
+    mov rdx, rdi
+    mov r8, [tiedin]
+    shl r8, 2
+    call file_read
+    mov rcx, [tiedin]
+    shl rcx, 2
+    cmp rax, rcx
+    jne .bad
+    mov rcx, rbx
+    mov rdx, [tiedin]
+    lea rdx, [rdi+rdx*8]
+    mov r8, [mdl+MD_NP]
+    sub r8, [tiedin]
+    sub r8, [tiedin]
+    shl r8, 2
+    call file_read
+    mov rcx, [mdl+MD_NP]
+    sub rcx, [tiedin]
+    sub rcx, [tiedin]
+    shl rcx, 2
+    cmp rax, rcx
+    jne .bad
+    mov rdx, [tiedin]
+    xor ecx, ecx
+    lea r8, [rdi+rdx*4]
+.u:
+    mov eax, [rdi+rcx*4]
+    mov [r8+rcx*4], eax
+    inc rcx
+    cmp rcx, rdx
+    jb .u
+    mov rcx, [d_params]
     mov rdx, rdi
     mov r8, [mdl+MD_NP]
     shl r8, 2
@@ -720,8 +787,8 @@ ck_load:
     call gpu_up
     add rsp, 40
     ret
-.vmuon:                         ; the file's v for all params, squeezed down to E and
-    sub rsp, 40                 ; the norms. E first, front to back, then the norms
+.vmuon:                         ; the file's v for all params, squeezed down to the
+    sub rsp, 40                 ; tables and the norms. tables first, then the norms
     mov rcx, rbx
     mov rdx, rdi
     mov r8, [mdl+MD_NP]
@@ -731,8 +798,7 @@ ck_load:
     shl rcx, 2
     cmp rax, rcx
     jne .bad
-    mov r9, [mdl+MD_V]
-    imul r9, [mdl+MD_D]
+    mov r9, [mdl+MD_LOFF]
     xor ecx, ecx
 .ve:
     cmp rcx, r9
@@ -784,6 +850,12 @@ ck_load:
     call fatal
 .wrong:
     lea rcx, [e_shape]
+    call fatal
+.wrongtab:
+    lea rcx, [e_untied]
+    call fatal
+.wrongnorm:
+    lea rcx, [e_enorm]
     call fatal
 
 section .rdata

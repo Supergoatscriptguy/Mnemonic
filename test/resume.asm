@@ -15,12 +15,22 @@
 ; and save_bg=1's files have to be the foreground writer's, and a stop while one is
 ; still being written has to resume. "resume save_bg=1" (or any one key=value)
 ; puts that on every run above too.
+; then untied=1 embed_norm=1 with the tables' own settings: the same stop and resume
+; (with muon, fp8, save_bg), what reads or refuses its checkpoints, init= from a tied
+; one, and single steps that show where each setting lands.
 ; then what the trainer refuses (settings that can't work, a val file that's also
 ; training data however it's spelled, another tokenizer, muon on adam's state),
 ; and a micro-batch without a single chat target, which has to change nothing.
 ; also: gen= goes by tok= and not the data, a data set has to be one tokenizer's
 ; and val= has to be from the same one (a file with no hash is tokenizer.bin's),
-; and a run that stops says which checkpoint is the last good one
+; and a run that stops says which checkpoint is the last good one.
+; muon's settings (muon_ema and the rest): three more rounds with all of them on,
+; a switch of the momentum form refused, and that the trainer hands model.asm the
+; schedule's multiplier and the step count. a tok= that isn't the data's is refused
+; before a sample could go through it, and bin\mixtok refuses sources from two
+; tokenizers.
+; last, both sets of settings at once: three rounds, each of the three header flags
+; refused on its own, and muon leaving U to adam
 default rel
 bits 64
 %include "lib.inc"
@@ -346,6 +356,163 @@ m_empty  db "a micro-batch with no target changes nothing: same weights, m and v
 align 8
 empties  dq y_a, y_b, y_c, y_d, y_e, y_f, 0
 
+
+; untied tables with the embed norm, nano's init and their own adam settings. five
+; rounds of straight, stopped and resumed
+%define UNT "untied=1 embed_norm=1 init_style=nano embed_lr=0.1 unembed_lr=2e-3 emb_b1=0.8 emb_b2=0.95 emb_eps=1e-10"
+run_ua   db "bin\train.exe tiny run=restest_uas data=scratch\restest\*.tok ", UNT, "", 0
+run_ua1  db "bin\train.exe tiny run=restest_uak data=scratch\restest\*.tok stop_at=23 ", UNT, "", 0
+run_ua2  db "bin\train.exe tiny run=restest_uak data=scratch\restest\*.tok ", UNT, "", 0
+pat_uas  db "checkpoints\restest_uas\*.ckpt", 0
+log_uas  db "logs\restest_uas.log", 0
+end_uas  db "checkpoints\restest_uas\step_00000040.ckpt", 0
+pat_uak  db "checkpoints\restest_uak\*.ckpt", 0
+log_uak  db "logs\restest_uak.log", 0
+end_uak  db "checkpoints\restest_uak\step_00000040.ckpt", 0
+mid_ua   db "checkpoints\restest_uak\step_00000023.ckpt", 0
+run_ub   db "bin\train.exe tiny run=restest_ubs data=scratch\restest\*.tok ", UNT, " save_bg=1", 0
+run_ub1  db "bin\train.exe tiny run=restest_ubk data=scratch\restest\*.tok stop_at=23 ", UNT, " save_bg=1", 0
+run_ub2  db "bin\train.exe tiny run=restest_ubk data=scratch\restest\*.tok ", UNT, " save_bg=1", 0
+pat_ubs  db "checkpoints\restest_ubs\*.ckpt", 0
+log_ubs  db "logs\restest_ubs.log", 0
+end_ubs  db "checkpoints\restest_ubs\step_00000040.ckpt", 0
+pat_ubk  db "checkpoints\restest_ubk\*.ckpt", 0
+log_ubk  db "logs\restest_ubk.log", 0
+end_ubk  db "checkpoints\restest_ubk\step_00000040.ckpt", 0
+mid_ub   db "checkpoints\restest_ubk\step_00000023.ckpt", 0
+run_uc   db "bin\train.exe tiny run=restest_ucs data=scratch\restest\*.tok ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1", 0
+run_uc1  db "bin\train.exe tiny run=restest_uck data=scratch\restest\*.tok stop_at=23 ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1", 0
+run_uc2  db "bin\train.exe tiny run=restest_uck data=scratch\restest\*.tok ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1", 0
+pat_ucs  db "checkpoints\restest_ucs\*.ckpt", 0
+log_ucs  db "logs\restest_ucs.log", 0
+end_ucs  db "checkpoints\restest_ucs\step_00000040.ckpt", 0
+pat_uck  db "checkpoints\restest_uck\*.ckpt", 0
+log_uck  db "logs\restest_uck.log", 0
+end_uck  db "checkpoints\restest_uck\step_00000040.ckpt", 0
+mid_uc   db "checkpoints\restest_uck\step_00000023.ckpt", 0
+run_ud   db "bin\train.exe tiny run=restest_uds data=scratch\restest\*.tok ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1 save_bg=1", 0
+run_ud1  db "bin\train.exe tiny run=restest_udk data=scratch\restest\*.tok stop_at=23 ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1 save_bg=1", 0
+run_ud2  db "bin\train.exe tiny run=restest_udk data=scratch\restest\*.tok ", UNT, " muon=1 fp8=1 adam16=1 fp8_logits=1 save_bg=1", 0
+pat_uds  db "checkpoints\restest_uds\*.ckpt", 0
+log_uds  db "logs\restest_uds.log", 0
+end_uds  db "checkpoints\restest_uds\step_00000040.ckpt", 0
+pat_udk  db "checkpoints\restest_udk\*.ckpt", 0
+log_udk  db "logs\restest_udk.log", 0
+end_udk  db "checkpoints\restest_udk\step_00000040.ckpt", 0
+mid_ud   db "checkpoints\restest_udk\step_00000023.ckpt", 0
+run_ue   db "bin\train.exe tiny run=restest_ues data=scratch\restest\*.tok ", UNT, " fp8=1 adam16=1", 0
+run_ue1  db "bin\train.exe tiny run=restest_uek data=scratch\restest\*.tok stop_at=23 ", UNT, " fp8=1 adam16=1", 0
+run_ue2  db "bin\train.exe tiny run=restest_uek data=scratch\restest\*.tok ", UNT, " fp8=1 adam16=1", 0
+pat_ues  db "checkpoints\restest_ues\*.ckpt", 0
+log_ues  db "logs\restest_ues.log", 0
+end_ues  db "checkpoints\restest_ues\step_00000040.ckpt", 0
+pat_uek  db "checkpoints\restest_uek\*.ckpt", 0
+log_uek  db "logs\restest_uek.log", 0
+end_uek  db "checkpoints\restest_uek\step_00000040.ckpt", 0
+mid_ue   db "checkpoints\restest_uek\step_00000023.ckpt", 0
+
+align 8
+set_ua   dq run_ua, run_ua1, run_ua2, pat_uas, pat_uak, log_uas, log_uak, mid_ua, end_uas, end_uak
+set_ub   dq run_ub, run_ub1, run_ub2, pat_ubs, pat_ubk, log_ubs, log_ubk, mid_ub, end_ubs, end_ubk
+set_uc   dq run_uc, run_uc1, run_uc2, pat_ucs, pat_uck, log_ucs, log_uck, mid_uc, end_ucs, end_uck
+set_ud   dq run_ud, run_ud1, run_ud2, pat_uds, pat_udk, log_uds, log_udk, mid_ud, end_uds, end_udk
+set_ue   dq run_ue, run_ue1, run_ue2, pat_ues, pat_uek, log_ues, log_uek, mid_ue, end_ues, end_uek
+untsets  dq set_ua, set_ub, set_uc, set_ud, set_ue, 0
+
+; then what reads or refuses such a checkpoint
+%define T "bin\train.exe tiny data=scratch\restest\*.tok "
+%define UA "run=restest_uas ", UNT
+u_eval   db T, UA, " eval=1", 0
+u_gen    db T, UA, " gen=The gen_count=1", 0
+u_q      db "bin\quantize.exe checkpoints\restest_uas\step_00000040.ckpt scratch\restest\u.mnm q8", 0
+u_g      db "bin\gguf.exe checkpoints\restest_uas\step_00000040.ckpt scratch\restest\u.gguf q8_0", 0
+u_mnm    db "scratch\restest\u.mnm", 0
+u_gguf   db "scratch\restest\u.gguf", 0
+; untied without the norm, to tell the two flags apart
+u_n      db T, "run=restest_un untied=1 stop_at=5", 0
+u_q2     db "bin\quantize.exe checkpoints\restest_un\step_00000005.ckpt scratch\restest\u.mnm q8", 0
+u_g2     db "bin\gguf.exe checkpoints\restest_un\step_00000005.ckpt scratch\restest\u.gguf q8_0", 0
+pat_un   db "checkpoints\restest_un\*.ckpt", 0
+r_u1     db T, "run=restest_un stop_at=6", 0
+r_u2     db T, "run=restest_un stop_at=6 untied=1 embed_norm=1", 0
+r_u3     db T, "run=restest_uas stop_at=41 untied=1", 0
+r_u4     db T, "run=restest_a stop_at=41 untied=1", 0
+r_u5     db T, "run=restest_j stop_at=1 embed_norm=1", 0
+r_u6     db T, "run=restest_j stop_at=1 embed_lr=1e-2", 0
+r_u7     db T, "run=restest_j stop_at=1 unembed_lr=1e-2", 0
+r_u8     db T, "run=restest_j stop_at=1 emb_b1=0.8", 0
+r_u9     db T, "run=restest_j stop_at=1 untied=1 adam16=1 emb_b2=0.999", 0
+r_u10    db T, "run=restest_j stop_at=1 init_style=nan", 0
+%define IN "run=restest_j stop_at=1 init=checkpoints\restest_un\step_00000005.ckpt"
+r_u11    db T, IN, 0
+r_u12    db T, IN, " untied=1 embed_norm=1", 0
+r_u13    db T, "run=restest_j stop_at=1 untied=1 embed_norm=1 init=checkpoints\restest_a\step_00000040.ckpt", 0
+r_u14    db T, "run=restest_j stop_at=1 untied=1 init=checkpoints\restest_uas\step_00000040.ckpt", 0
+r_uok    db T, IN, " untied=1", 0
+r_uok2   db T, "run=restest_j stop_at=1 untied=1 adam16=1 emb_b2=0.996", 0
+m_u1     db "an untied checkpoint without untied=1 is refused", 0
+m_u2     db "embed_norm=1 on one written without it", 0
+m_u3     db "a normed one without embed_norm=1", 0
+m_u4     db "a tied checkpoint resumed with untied=1", 0
+m_u5     db "embed_norm=1 without untied=1", 0
+m_u6     db "embed_lr without untied=1", 0
+m_u7     db "unembed_lr without untied=1", 0
+m_u8     db "emb_b1 without untied=1", 0
+m_u9     db "adam16=1 emb_b2=0.999", 0
+m_u10    db "init_style=nan", 0
+m_u11    db "init= from untied into tied", 0
+m_u12    db "init= into embed_norm=1 from one without", 0
+m_u13    db "also from a tied one", 0
+m_u14    db "and from a normed one without it", 0
+m_uok    db "init= from untied into untied runs", 0
+m_uok2   db "adam16=1 emb_b2=0.996 runs", 0
+align 8
+urefuse  dq r_u1, 1, m_u1, r_u2, 1, m_u2, r_u3, 1, m_u3, r_u4, 1, m_u4, r_u5, 1, m_u5
+         dq r_u6, 1, m_u6, r_u7, 1, m_u7, r_u8, 1, m_u8, r_u9, 1, m_u9, r_u10, 1, m_u10
+         dq r_u11, 1, m_u11, r_u12, 1, m_u12, r_u13, 1, m_u13, r_u14, 1, m_u14
+         dq r_uok, 2, m_uok, r_uok2, 2, m_uok2, 0
+
+; init= from the tied straight run: E twice, the rest moved up
+u_i      db T, "run=restest_ui untied=1 lr=0 stop_at=1 init=checkpoints\restest_a\step_00000040.ckpt", 0
+pat_ui   db "checkpoints\restest_ui\*.ckpt", 0
+end_ui   db "checkpoints\restest_ui\step_00000001.ckpt", 0
+m_copy   db "init= from a tied checkpoint: E and U are both its E, the rest is its rest", 0
+; one step from the unnormed run's weights, to see where each rate lands. step 1 of
+; 5 warmup, so the multiplier is 1/5
+%define S "run=restest_ur untied=1 stop_at=1 warmup=5 init=checkpoints\restest_un\step_00000005.ckpt "
+u_r1     db T, S, "lr=0 embed_lr=1e-3 unembed_lr=2e-4 emb_b1=0.8 emb_b2=0.99", 0
+u_r2     db T, S, "lr=1e-3 wd=0.5 emb_eps=1e3", 0
+u_r3     db T, S, "lr=1e-3 wd=0.5 embed_lr=1e-3", 0
+src_un   db "checkpoints\restest_un\step_00000005.ckpt", 0
+pat_ur   db "checkpoints\restest_ur\*.ckpt", 0
+end_ur   db "checkpoints\restest_ur\step_00000001.ckpt", 0
+m_r1e    db "embed_lr x the multiplier is the biggest move in E (2e-4)", 0
+m_r1u    db "unembed_lr x it is the biggest move in U (4e-5)", 0
+m_r1x    db "lr=0: the layers and norms don't move", 0
+m_r1b    db "the tables' m and v have emb_b1 and emb_b2 (v = m^2 / 4)", 0
+m_r1n    db "the norms' have the run's betas (v = 5 m^2)", 0
+m_r2e    db "emb_eps=1e3 all but stops E and U", 0
+m_r2n    db "while the norms move by the run's lr", 0
+m_r2d    db "without its own rate a table is decayed (tokens with no gradient)", 0
+m_r3d    db "with embed_lr, E isn't", 0
+m_vz     db "muon: v is kept for E, U and the norms and is zero for the layers", 0
+m_flags  db "the header says untied and embed norm (offsets 176, 192)", 0
+m_ubg    db "untied: background saves write the foreground writer's bytes", 0
+m_uread  db "eval=1 reads it", 0
+m_ugen   db "gen= samples from it", 0
+m_uq     db "quantize refuses it", 0
+m_ug     db "gguf refuses it", 0
+m_unof   db "and neither wrote a file", 0
+c_e3     dd 1.0e3
+c_r1e    dd 2.0e-4
+c_r1u    dd 4.0e-5
+c_quart  dd 0.25
+c_tiny   dd 2.0e-6
+c_lo     dd 0.98
+c_hi     dd 1.02
+c_small  dd 3.0e-5
+c_rel4   dd 1.0e-4
+
 align 16
 c_abs    dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 c_five   dd 5.0
@@ -366,6 +533,186 @@ pat_y    db "checkpoints\restest_y\*.ckpt", 0
 log_y    db "logs\restest_y.log", 0
 end_y    db "checkpoints\restest_y\step_00000040.ckpt", 0
 m_rlow   db "and with recompute=1 on two streams, the same bytes again", 0
+; all of muon's settings. the warmup and the falling decay are still on their way
+; at the stop
+%define NANO " muon=1 muon_ema=1 muon_beta_steps=30 muon_wd=0.45 muon_cautious=1 muon_wd_end=linear matrix_lr=0.01"
+%macro roundset 3                  ; label, run name, more settings
+%%a  db "bin\train.exe tiny run=restest_", %2, "a data=scratch\restest\*.tok", NANO, %3, 0
+%%b1 db "bin\train.exe tiny run=restest_", %2, "b data=scratch\restest\*.tok stop_at=23", NANO, %3, 0
+%%b2 db "bin\train.exe tiny run=restest_", %2, "b data=scratch\restest\*.tok", NANO, %3, 0
+%%pa db "checkpoints\restest_", %2, "a\*.ckpt", 0
+%%pb db "checkpoints\restest_", %2, "b\*.ckpt", 0
+%%la db "logs\restest_", %2, "a.log", 0
+%%lb db "logs\restest_", %2, "b.log", 0
+%%m  db "checkpoints\restest_", %2, "b\step_00000023.ckpt", 0
+%%ea db "checkpoints\restest_", %2, "a\step_00000040.ckpt", 0
+%%eb db "checkpoints\restest_", %2, "b\step_00000040.ckpt", 0
+align 8
+%1   dq %%a, %%b1, %%b2, %%pa, %%pb, %%la, %%lb, %%m, %%ea, %%eb
+%endmacro
+    roundset set_n1, "n1", ""
+    roundset set_n2, "n2", " save_bg=1"
+    roundset set_n3, "n3", " fp8=1 adam16=1"
+
+; the momentum's form is in the checkpoint
+%define M "bin\train.exe tiny run=restest_nm data=scratch\restest\*.tok muon=1 "
+pat_nm   db "checkpoints\restest_nm\*.ckpt", 0
+end_nm   db "checkpoints\restest_nm\step_00000005.ckpt", 0
+nm_ema   db M, "muon_ema=1 stop_at=5", 0
+nm_off   db M, "stop_at=6", 0
+nm_on    db M, "muon_ema=1 stop_at=6", 0
+nm_sum   db M, "stop_at=5", 0
+nm_init  db "bin\train.exe tiny run=restest_ni data=scratch\restest\*.tok muon=1 stop_at=1 init=checkpoints\restest_nm\step_00000005.ckpt", 0
+pat_ni   db "checkpoints\restest_ni\*.ckpt", 0
+m_emarun db "a muon_ema=1 run", 0
+m_emaw   db "the checkpoint says which form (offset 184)", 0
+m_sumw   db "0 for the sum form", 0
+m_sumrun db "a sum form run", 0
+m_emaoff db "resuming a moving average as a sum is refused", 0
+m_emaon  db "and the same one resumes", 0
+m_sumon  db "a sum read as an average is refused", 0
+m_emain  db "init= takes either, the momentum starts over", 0
+; the schedule's multiplier reaches matrix_lr: a fifth of 0.05 at step 0 of a
+; warmup of 5 is 0.01 without one (lr the same way, for E's sake)
+%define W "bin\train.exe tiny data=scratch\restest\*.tok muon=1 stop_at=1 run=restest_"
+w_a      db W, "wa matrix_lr=0.05 lr=5e-3 warmup=5", 0
+w_b      db W, "wb matrix_lr=0.01 lr=1e-3 warmup=0", 0
+w_c      db W, "wc matrix_lr=0.05 lr=1e-3 warmup=0", 0
+pat_wa   db "checkpoints\restest_wa\*.ckpt", 0
+pat_wb   db "checkpoints\restest_wb\*.ckpt", 0
+pat_wc   db "checkpoints\restest_wc\*.ckpt", 0
+end_wa   db "checkpoints\restest_wa\step_00000001.ckpt", 0
+end_wb   db "checkpoints\restest_wb\step_00000001.ckpt", 0
+end_wc   db "checkpoints\restest_wc\step_00000001.ckpt", 0
+m_mult   db "matrix_lr goes by the schedule", 0
+m_multc  db "(and the bytes do depend on it)", 0
+; a two step run: muon_wd=4 falling is 4 and then 2
+%define D "bin\train.exe tiny data=scratch\restest\*.tok muon=1 tokens=2048 run=restest_"
+d_e      db D, "de muon_wd=4 muon_wd_end=linear", 0
+d_f1     db D, "df muon_wd=4 stop_at=1", 0
+d_f2     db D, "df muon_wd=2", 0
+d_g      db D, "dg muon_wd=4", 0
+pat_de   db "checkpoints\restest_de\*.ckpt", 0
+pat_df   db "checkpoints\restest_df\*.ckpt", 0
+pat_dg   db "checkpoints\restest_dg\*.ckpt", 0
+end_de   db "checkpoints\restest_de\step_00000002.ckpt", 0
+end_df   db "checkpoints\restest_df\step_00000002.ckpt", 0
+end_dg   db "checkpoints\restest_dg\step_00000002.ckpt", 0
+m_fall   db "the falling decay goes by the run's step count", 0
+m_fallg  db "(and the bytes do depend on it)", 0
+r_nm1    db J, "muon_ema=1 stop_at=1", 0
+r_nm2    db J, "muon_wd=0.45 stop_at=1", 0
+r_nm3    db J, "muon_cautious=1 stop_at=1", 0
+r_nm4    db J, "muon_wd_end=linear stop_at=1", 0
+r_nm5    db J, "matrix_lr=0.01 stop_at=1", 0
+r_nm6    db J, "muon_beta0=0.85 stop_at=1", 0
+r_we     db J, "muon=1 muon_wd_end=cosine stop_at=1", 0
+r_ml     db J, "muon=1 matrix_lr=0.01 muon_scale=0.2 stop_at=1", 0
+r_ml2    db J, "muon=1 matrix_lr=0.01 muon_lr=2 stop_at=1", 0
+r_b0     db J, "muon=1 muon_beta0=0.85 stop_at=1", 0
+r_bs     db J, "muon=1 muon_beta_steps=30 stop_at=1", 0
+r_b0x    db J, "muon=1 muon_ema=1 adam16=1 muon_beta0=0.999 stop_at=1", 0
+r_b1x    db J, "muon=1 muon_ema=1 muon_beta=1 stop_at=1", 0
+r_neg    db J, "muon=1 muon_wd=-1 stop_at=1", 0
+r_nmok   db J, "muon=1 muon_ema=1 adam16=1 stop_at=1", 0
+m_nm1    db "muon_ema without muon=1 is refused", 0
+m_nm2    db "so is muon_wd", 0
+m_nm3    db "muon_cautious", 0
+m_nm4    db "muon_wd_end", 0
+m_nm5    db "matrix_lr", 0
+m_nm6    db "and muon_beta0", 0
+m_we     db "muon_wd_end=cosine is refused", 0
+m_ml     db "matrix_lr with muon_scale is refused", 0
+m_ml2    db "and with muon_lr", 0
+m_b0     db "muon_beta0 without muon_ema is refused", 0
+m_bs     db "and muon_beta_steps", 0
+m_b0x    db "adam16=1 with muon_beta0=0.999 is refused", 0
+m_b1x    db "muon_ema=1 with muon_beta=1 is refused", 0
+m_neg    db "a negative muon_wd is refused", 0
+m_nmok   db "muon_ema=1 adam16=1 runs", 0
+align 8
+nanoref  dq r_nm1, 1, m_nm1, r_nm2, 1, m_nm2, r_nm3, 1, m_nm3, r_nm4, 1, m_nm4
+         dq r_nm5, 1, m_nm5, r_nm6, 1, m_nm6, r_we, 1, m_we, r_ml, 1, m_ml, r_ml2, 1, m_ml2
+         dq r_b0, 1, m_b0, r_bs, 1, m_bs, r_b0x, 1, m_b0x, r_b1x, 1, m_b1x, r_neg, 1, m_neg
+         dq r_nmok, 2, m_nmok, 0
+; tok= against the data's mark, on a fresh run, init= and resumes of the good
+; checkpoint
+%define K "bin\train.exe tiny stop_at=6 data=scratch\restest\*.tok run=restest_"
+k_fresh  db K, "o tok=scratch\restest\other.bin", 0
+k_data   db "bin\train.exe tiny stop_at=1 run=restest_o data=scratch\restest\other.alt val=scratch\restest\otherv.alt", 0
+k_ok     db K, "o", 0
+k_init   db K, "o init=scratch\restest\good.ckpt tok=scratch\restest\other.bin", 0
+k_res    db K, "p tok=scratch\restest\other.bin", 0
+k_force  db K, "p tok=scratch\restest\other.bin forcetok=1", 0
+m_kfresh db "a fresh run with another tokenizer's tok= is refused", 0
+m_kdata  db "so is data that the default tok= didn't make", 0
+m_kok    db "the data's own runs", 0
+m_kinit  db "init= with the wrong tok= is refused", 0
+m_kres   db "and a resume", 0
+m_kforce db "unless forcetok=1", 0
+; mixtok: sources with one mark (or none: tokenizer.bin's) mix, two don't
+%define X2 "bin\mixtok.exe scratch\restest\mx 15000 1 scratch\restest\part_0.tok 1 scratch\restest\"
+x_bad    db X2, "other.alt", 0
+x_same   db X2, "part_1.tok", 0
+x_noh    db X2, "noh.alt", 0
+pat_mx   db "scratch\restest\mx_*.tok", 0
+mx_out   db "scratch\restest\mx_000.tok", 0
+m_xbad   db "mixtok refuses sources from two tokenizers", 0
+m_xsame  db "one tokenizer's mix", 0
+m_xnoh   db "and a file with no mark goes with tokenizer.bin's", 0
+
+; both of those at once, stopped and resumed
+%define TAB " untied=1 embed_norm=1 init_style=nano embed_lr=0.1 unembed_lr=2e-3 emb_b1=0.8 emb_b2=0.95 emb_eps=1e-10"
+    roundset set_c1, "c1", TAB
+    roundset set_c2, "c2", {TAB, " save_bg=1"}
+    roundset set_c3, "c3", {TAB, " fp8=1 adam16=1"}
+
+; three flags, three places in the header, each checked on its own
+%define F "bin\train.exe tiny run=restest_cf data=scratch\restest\*.tok muon=1 "
+%define G "bin\train.exe tiny run=restest_cg data=scratch\restest\*.tok muon=1 "
+cf_new   db F, "muon_ema=1 untied=1 embed_norm=1 stop_at=5", 0
+cf_ema   db F, "untied=1 embed_norm=1 stop_at=6", 0
+cf_norm  db F, "muon_ema=1 untied=1 stop_at=6", 0
+cf_ok    db F, "muon_ema=1 untied=1 embed_norm=1 stop_at=6", 0
+cg_new   db G, "muon_ema=1 untied=1 stop_at=5", 0
+cg_tied  db G, "muon_ema=1 stop_at=6", 0
+cg_ok    db G, "muon_ema=1 untied=1 stop_at=6", 0
+pat_cf   db "checkpoints\restest_cf\*.ckpt", 0
+pat_cg   db "checkpoints\restest_cg\*.ckpt", 0
+end_cf   db "checkpoints\restest_cf\step_00000005.ckpt", 0
+end_cg   db "checkpoints\restest_cg\step_00000005.ckpt", 0
+m_cfrun  db "5 steps with all three flags", 0
+m_cfhdr  db "untied at 176, the momentum's form at 184, the norm at 192", 0
+m_cfema  db "a resume without muon_ema is refused", 0
+m_cfnorm db "one without embed_norm is refused", 0
+m_cfok   db "and with all three it goes on", 0
+m_cgrun  db "5 steps untied, no norm", 0
+m_cghdr  db "its norm flag is 0", 0
+m_cgtied db "a resume without untied is refused", 0
+m_cgok   db "and with it, goes on", 0
+; one step with and without muon from the same start: E, U and the norms are
+; adam's either way, so only the layers may differ. muon_layers starting at V*D
+; would step U
+%define V "bin\train.exe tiny data=scratch\restest\*.tok untied=1 embed_norm=1 stop_at=1 run=restest_"
+va_run   db V, "va", 0
+vb_run   db V, "vb muon=1", 0
+vc_run   db V, "vc embed_lr=0.1", 0
+vd_run   db V, "vd embed_lr=0.1 muon=1", 0
+pat_va   db "checkpoints\restest_va\*.ckpt", 0
+pat_vb   db "checkpoints\restest_vb\*.ckpt", 0
+pat_vc   db "checkpoints\restest_vc\*.ckpt", 0
+pat_vd   db "checkpoints\restest_vd\*.ckpt", 0
+end_va   db "checkpoints\restest_va\step_00000001.ckpt", 0
+end_vb   db "checkpoints\restest_vb\step_00000001.ckpt", 0
+end_vc   db "checkpoints\restest_vc\step_00000001.ckpt", 0
+end_vd   db "checkpoints\restest_vd\step_00000001.ckpt", 0
+m_vtab   db "muon leaves E's and U's weights and moments to adam", 0
+m_vnorm  db "and the norms", 0
+m_vlay   db "(the layers do differ)", 0
+align 8
+vruns    dq pat_va, va_run, pat_vb, vb_run, pat_vc, vc_run, pat_vd, vd_run, 0
+vpairs   dq end_va, end_vb, end_vc, end_vd, 0
+
 align 8
 ; a round: straight run, stopped run, resumed run, their checkpoint patterns and
 ; logs, the stopped run's checkpoint, and the two final ones
@@ -410,6 +757,15 @@ start:
     call round
     say "muon=1", 13, 10
     lea rcx, [set_muon]
+    call round
+    say "muon's settings, all on", 13, 10
+    lea rcx, [set_n1]
+    call round
+    say "  with save_bg=1", 13, 10
+    lea rcx, [set_n2]
+    call round
+    say "  with fp8=1 adam16=1", 13, 10
+    lea rcx, [set_n3]
     call round
     say "recompute=1", 13, 10
     call recomputed
@@ -461,11 +817,175 @@ start:
     call mixed
     say "a data file with no hash", 13, 10
     call hashless
+    say "the momentum's form", 13, 10
+    call forms
+    say "muon's settings from the trainer", 13, 10
+    call wired
+    say "tok= and the data", 13, 10
+    call toks
+    say "mixtok and two tokenizers", 13, 10
+    call mixmarks
     say "a val file from another tokenizer", 13, 10
     call valtok
     say "stopping with a background save just made", 13, 10
     call lastgood
+    say "untied=1 embed_norm=1", 13, 10
+    call untied
+    say "muon's and the tables' settings together", 13, 10
+    lea rcx, [set_c1]
+    call round
+    say "  with save_bg=1", 13, 10
+    lea rcx, [set_c2]
+    call round
+    say "  with fp8=1 adam16=1", 13, 10
+    lea rcx, [set_c3]
+    call round
+    call three
+    call usplit
     jmp t_done
+
+%macro exits_with 3
+    lea rcx, [%1]
+    mov edx, %2
+    lea r8, [%3]
+    call exits
+%endmacro
+
+; wipe a run's checkpoints (%1), then %2 has to exit with %3 (%4 names the check)
+%macro fresh 4
+    lea rcx, [%1]
+    call wipe
+    exits_with %2, %3, %4
+%endmacro
+; rcx, rdx = two checkpoints that must not match
+%macro differ 3
+    lea rcx, [%1]
+    call file_read_all
+    mov [fa], rax
+    lea rcx, [%2]
+    call file_read_all
+    mov rsi, [fa]
+    mov rdi, rax
+    mov rcx, rdx
+    mov qword [rsi+CK_ELAPSED], 0
+    mov qword [rdi+CK_ELAPSED], 0
+    repe cmpsb
+    setne cl
+    movzx ecx, cl
+    lea rdx, [%3]
+    call t_ok
+%endmacro
+
+forms:
+    push rsi
+    push rdi
+    sub rsp, 40
+    fresh pat_nm, nm_ema, 2, m_emarun
+    lea rcx, [end_nm]
+    call file_read_all
+    cmp qword [rax+CK_MUONEMA], 1
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_emaw]
+    call t_ok
+    exits_with nm_off, 1, m_emaoff
+    lea rcx, [pat_ni]
+    call wipe
+    exits_with nm_init, 2, m_emain
+    exits_with nm_on, 2, m_emaon
+    fresh pat_nm, nm_sum, 2, m_sumrun
+    lea rcx, [end_nm]
+    call file_read_all
+    cmp qword [rax+CK_MUONEMA], 0
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_sumw]
+    call t_ok
+    exits_with nm_on, 1, m_sumon
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+wired:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    fresh pat_wa, w_a, 2, m_mult
+    fresh pat_wb, w_b, 2, m_mult
+    fresh pat_wc, w_c, 2, m_multc
+    lea rcx, [end_wa]
+    lea rdx, [end_wb]
+    lea r8, [m_mult]
+    call same
+    differ end_wa, end_wc, m_multc
+    fresh pat_de, d_e, 0, m_fall
+    fresh pat_df, d_f1, 2, m_fall
+    exits_with d_f2, 0, m_fall
+    fresh pat_dg, d_g, 0, m_fallg
+    lea rcx, [end_de]
+    lea rdx, [end_df]
+    lea r8, [m_fall]
+    call same
+    differ end_de, end_dg, m_fallg
+    lea rbx, [nanoref]
+.r:
+    cmp qword [rbx], 0
+    je .done
+    lea rcx, [pat_j]
+    call wipe
+    mov rcx, [rbx]
+    call run
+    cmp rax, [rbx+8]
+    sete cl
+    movzx ecx, cl
+    mov rdx, [rbx+16]
+    call t_ok
+    add rbx, 24
+    jmp .r
+.done:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; after sampling (other.bin), mismatched (other.alt) and diverging (good.ckpt)
+toks:
+    sub rsp, 40
+    lea rcx, [pat_o]
+    call wipe
+    exits_with k_fresh, 1, m_kfresh
+    lea rcx, [pat_o]
+    call wipe
+    exits_with k_data, 1, m_kdata
+    lea rcx, [pat_o]
+    call wipe
+    exits_with k_ok, 2, m_kok
+    lea rcx, [pat_o]
+    call wipe
+    exits_with k_init, 1, m_kinit
+    mov rcx, [hashat]
+    call headed
+    exits_with k_res, 1, m_kres
+    mov rcx, [hashat]
+    call headed
+    exits_with k_force, 2, m_kforce
+    add rsp, 40
+    ret
+
+mixmarks:
+    sub rsp, 40
+    fresh pat_mx, x_bad, 1, m_xbad
+    lea rcx, [mx_out]
+    call file_exists
+    test eax, eax
+    check z, "mixtok wrote nothing for them"
+    fresh pat_mx, x_same, 0, m_xsame
+    fresh pat_mx, x_noh, 0, m_xnoh
+    add rsp, 40
+    ret
 
 background:
     push rbx
@@ -1213,13 +1733,6 @@ exits:
     pop rbx
     ret
 
-%macro exits_with 3
-    lea rcx, [%1]
-    mov edx, %2
-    lea r8, [%3]
-    call exits
-%endmacro
-
 mismatched:
     push rbx
     push rsi
@@ -1589,6 +2102,510 @@ section .rdata
 m_same db "both end on the same weights, adam state, step, data position and rng, bit for bit", 0
 s_from db "start step=23", 13, 10, 0
 section .text
+
+
+TVD equ 32768 * 128             ; tiny's table
+
+section .bss
+alignb 8
+ra       resq 1                 ; the checkpoint the step started from
+rb       resq 1                 ; the one after it
+rn       resq 1                 ; params
+section .text
+
+; rcx = before, rdx = after: both read into ra, rb, rn
+pair:
+    push rbx
+    sub rsp, 32
+    mov rbx, rdx
+    call file_read_all
+    mov [ra], rax
+    mov rcx, rbx
+    call file_read_all
+    mov [rb], rax
+    lea rax, [rdx-CK_SIZE]
+    xor edx, edx
+    mov ecx, 12
+    div rcx
+    mov [rn], rax
+    add rsp, 32
+    pop rbx
+    ret
+
+; rcx = first param, rdx = end. xmm0 = the biggest |after - before|
+moved:
+    mov rax, [ra]
+    add rax, CK_SIZE
+    mov r8, [rb]
+    add r8, CK_SIZE
+    vxorps xmm0, xmm0, xmm0
+.l:
+    vmovss xmm1, [r8+rcx*4]
+    vsubss xmm1, xmm1, [rax+rcx*4]
+    vandps xmm1, xmm1, [c_abs]
+    vmaxss xmm0, xmm0, xmm1
+    inc rcx
+    cmp rcx, rdx
+    jb .l
+    ret
+
+; rcx = first, rdx = end, xmm2 = the k in v = k m^2. eax = 1 if every element with
+; an m has it (to 1e-4) and some do
+vm2:
+    mov rax, [rn]
+    mov r8, [rb]
+    lea r8, [r8+rax*4+CK_SIZE]  ; m
+    lea r9, [r8+rax*4]          ; v
+    xor r10d, r10d
+.l:
+    vmovss xmm0, [r8+rcx*4]
+    vxorps xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    je .n
+    inc r10
+    vmulss xmm0, xmm0, xmm0
+    vmulss xmm0, xmm0, xmm2
+    vsubss xmm1, xmm0, [r9+rcx*4]
+    vandps xmm1, xmm1, [c_abs]
+    vmulss xmm0, xmm0, [c_rel4]
+    vaddss xmm0, xmm0, [c_floor]
+    vcomiss xmm0, xmm1
+    jbe .no
+.n:
+    inc rcx
+    cmp rcx, rdx
+    jb .l
+    test r10, r10
+    setnz al
+    movzx eax, al
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; E's elements that never had a gradient (m = 0 after the one step): eax = how many
+; of them changed, edx = how many there are
+idle:
+    mov rax, [rn]
+    mov r8, [rb]
+    lea r8, [r8+rax*4+CK_SIZE]
+    mov r9, [ra]
+    mov r10, [rb]
+    xor eax, eax
+    xor edx, edx
+    xor ecx, ecx
+.l:
+    cmp dword [r8+rcx*4], 0
+    jne .n
+    mov r11d, [r9+rcx*4+CK_SIZE]
+    test r11d, r11d             ; nothing to decay
+    jz .n
+    inc edx
+    cmp r11d, [r10+rcx*4+CK_SIZE]
+    je .n
+    inc eax
+.n:
+    inc rcx
+    cmp rcx, TVD
+    jb .l
+    ret
+
+; xmm0 = a move, xmm1 = what it should be: within 2%
+%macro near 2
+    vmovss xmm1, [%1]
+    vdivss xmm0, xmm0, xmm1
+    vcomiss xmm0, [c_lo]
+    seta cl
+    vmovss xmm1, [c_hi]
+    vcomiss xmm1, xmm0
+    seta al
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [%2]
+    call t_ok
+%endmacro
+
+untied:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    lea rbx, [untsets]
+.r:
+    mov rcx, [rbx]
+    test rcx, rcx
+    jz .rounds
+    call round
+    add rbx, 8
+    jmp .r
+.rounds:
+    lea rcx, [end_uas]
+    lea rdx, [end_ubs]
+    lea r8, [m_ubg]
+    call same
+    lea rcx, [end_ucs]
+    lea rdx, [end_uds]
+    lea r8, [m_ubg]
+    call same
+    lea rcx, [end_uas]
+    call file_read_all
+    cmp qword [rax+CK_UNTIED], 1
+    sete cl
+    cmp qword [rax+CK_ENORM], 1
+    sete dl
+    and cl, dl
+    movzx ecx, cl
+    lea rdx, [m_flags]
+    call t_ok
+    call vzero
+    exits_with u_eval, 0, m_uread
+    exits_with u_gen, 0, m_ugen
+    lea rcx, [u_mnm]
+    call file_delete
+    lea rcx, [u_gguf]
+    call file_delete
+    exits_with u_q, 1, m_uq
+    exits_with u_g, 1, m_ug
+    lea rcx, [pat_un]
+    call wipe
+    lea rcx, [u_n]
+    call run
+    cmp eax, 2
+    check e, "5 steps untied without the norm"
+    exits_with u_q2, 1, m_uq
+    exits_with u_g2, 1, m_ug
+    lea rcx, [u_mnm]
+    call file_exists
+    mov ebx, eax
+    lea rcx, [u_gguf]
+    call file_exists
+    or eax, ebx
+    check z, "and neither wrote a file"
+    ; refusals, each from no checkpoint of restest_j's
+    lea rbx, [urefuse]
+.f:
+    lea rcx, [pat_j]
+    call wipe
+    cmp qword [rbx], 0
+    je .fd
+    mov rcx, [rbx]
+    mov rdx, [rbx+8]
+    mov r8, [rbx+16]
+    call exits
+    add rbx, 24
+    jmp .f
+.fd:
+    call copied
+    call rates
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; a resume that changes any one of the three flags is refused
+three:
+    sub rsp, 40
+    lea rcx, [pat_cf]
+    call wipe
+    lea rcx, [pat_cg]
+    call wipe
+    exits_with cf_new, 2, m_cfrun
+    lea rcx, [end_cf]
+    call file_read_all
+    cmp qword [rax+176], 1
+    sete cl
+    cmp qword [rax+184], 1
+    sete dl
+    and cl, dl
+    cmp qword [rax+192], 1
+    sete dl
+    and cl, dl
+    movzx ecx, cl
+    lea rdx, [m_cfhdr]
+    call t_ok
+    exits_with cf_ema, 1, m_cfema
+    exits_with cf_norm, 1, m_cfnorm
+    exits_with cf_ok, 2, m_cfok
+    exits_with cg_new, 2, m_cgrun
+    lea rcx, [end_cg]
+    call file_read_all
+    cmp qword [rax+CK_ENORM], 0
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_cghdr]
+    call t_ok
+    exits_with cg_tied, 1, m_cgtied
+    exits_with cg_ok, 2, m_cgok
+    add rsp, 40
+    ret
+
+usplit:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    lea rbx, [vruns]
+.r:
+    cmp qword [rbx], 0
+    je .cmp
+    mov rcx, [rbx]
+    call wipe
+    mov rcx, [rbx+8]
+    call run
+    cmp eax, 2
+    check e, "one step"
+    add rbx, 16
+    jmp .r
+.cmp:
+    lea rbx, [vpairs]
+.p:
+    cmp qword [rbx], 0
+    je .done
+    mov rcx, [rbx]
+    mov rdx, [rbx+8]
+    call pair
+    call .two
+    ; E and U: weights, then m
+    mov rsi, rax
+    mov rdi, rdx
+    mov ecx, 2 * TVD
+    repe cmpsd
+    sete r8b
+    mov r9, [rn]
+    lea rsi, [rax+r9*4]
+    lea rdi, [rdx+r9*4]
+    mov ecx, 2 * TVD
+    repe cmpsd
+    sete r9b
+    and r8b, r9b
+    movzx ecx, r8b
+    lea rdx, [m_vtab]
+    call t_ok
+    call .two
+    mov r9, [rn]
+    lea rsi, [rax+r9*4-5*128*4]     ; 2 layers: 5 norms
+    lea rdi, [rdx+r9*4-5*128*4]
+    mov ecx, 5 * 128
+    repe cmpsd
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_vnorm]
+    call t_ok
+    call .two
+    lea rsi, [rax+2*TVD*4]
+    lea rdi, [rdx+2*TVD*4]
+    mov rcx, [rn]
+    sub rcx, 2 * TVD + 5 * 128
+    repe cmpsd
+    setne cl
+    movzx ecx, cl
+    lea rdx, [m_vlay]
+    call t_ok
+    add rbx, 16
+    jmp .p
+.done:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+.two:                           ; rax, rdx = the two files' weights
+    mov rax, [ra]
+    add rax, CK_SIZE
+    mov rdx, [rb]
+    add rdx, CK_SIZE
+    ret
+
+; muon's v in the file of an untied run: E, U and the norms, nothing between
+vzero:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [end_ucs]
+    call file_read_all
+    lea rsi, [rax+CK_SIZE]
+    lea rax, [rdx-CK_SIZE]
+    xor edx, edx
+    mov ecx, 12
+    div rcx
+    mov r8, rax                 ; params
+    lea rsi, [rsi+rax*8]        ; v
+    xor r9d, r9d                ; nonzero: E
+    xor ecx, ecx
+.e:
+    or r9d, [rsi+rcx*4]
+    inc rcx
+    cmp rcx, TVD
+    jb .e
+    xor r10d, r10d              ; U
+.u:
+    or r10d, [rsi+rcx*4]
+    inc rcx
+    cmp rcx, 2 * TVD
+    jb .u
+    xor r11d, r11d              ; the layers
+    lea rdx, [r8-5*128]         ; 2 layers: 5 norms
+.l:
+    or r11d, [rsi+rcx*4]
+    inc rcx
+    cmp rcx, rdx
+    jb .l
+    xor ebx, ebx
+.n:
+    or ebx, [rsi+rcx*4]
+    inc rcx
+    cmp rcx, r8
+    jb .n
+    test r9d, r9d
+    setnz al
+    test r10d, r10d
+    setnz cl
+    and al, cl
+    test ebx, ebx
+    setnz cl
+    and al, cl
+    test r11d, r11d
+    setz cl
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_vz]
+    call t_ok
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+copied:
+    push rsi
+    push rdi
+    sub rsp, 40
+    lea rcx, [pat_ui]
+    call wipe
+    lea rcx, [u_i]
+    call run
+    cmp eax, 2
+    check e, "one step of lr 0 from a tied checkpoint into untied=1"
+    lea rcx, [end_a]
+    call file_read_all
+    mov [ra], rax
+    lea rax, [rdx-CK_SIZE]
+    xor edx, edx
+    mov ecx, 12
+    div rcx
+    mov [rn], rax
+    lea rcx, [end_ui]
+    call file_read_all
+    mov [rb], rax
+    mov rsi, [ra]
+    add rsi, CK_SIZE
+    mov rdi, [rb]
+    add rdi, CK_SIZE
+    mov rcx, TVD
+    repe cmpsd                  ; E
+    jne .bad
+    mov rsi, [ra]
+    add rsi, CK_SIZE
+    mov rcx, TVD
+    repe cmpsd                  ; U = E
+    jne .bad
+    mov rsi, [ra]
+    add rsi, CK_SIZE + TVD * 4
+    mov rcx, [rn]
+    sub rcx, TVD
+    repe cmpsd
+.bad:
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_copy]
+    call t_ok
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+; rcx = a command: from restest_un's step 5, one step. leaves the pair in ra, rb
+stepped:
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    lea rcx, [pat_ur]
+    call wipe
+    mov rcx, rbx
+    call run
+    cmp eax, 2
+    check e, "one step from the untied run's weights"
+    lea rcx, [src_un]
+    lea rdx, [end_ur]
+    call pair
+    add rsp, 32
+    pop rbx
+    ret
+
+rates:
+    sub rsp, 40
+    lea rcx, [u_r1]
+    call stepped
+    xor ecx, ecx
+    mov edx, TVD
+    call moved
+    near c_r1e, m_r1e
+    mov ecx, TVD
+    mov edx, 2 * TVD
+    call moved
+    near c_r1u, m_r1u
+    mov ecx, 2 * TVD
+    mov rdx, [rn]
+    call moved
+    vxorps xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    check e, "lr=0: the layers and norms don't move"
+    xor ecx, ecx
+    mov edx, 2 * TVD
+    vmovss xmm2, [c_quart]
+    call vm2
+    test eax, eax
+    check nz, "the tables' m and v have emb_b1 and emb_b2 (v = m^2 / 4)"
+    mov rdx, [rn]
+    lea rcx, [rdx-5*128]
+    vmovss xmm2, [c_five]
+    call vm2
+    test eax, eax
+    check nz, "the norms' have the run's betas (v = 5 m^2)"
+    lea rcx, [u_r2]
+    call stepped
+    call idle
+    test eax, eax
+    setnz cl
+    cmp eax, edx
+    sete al
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_r2d]
+    call t_ok
+    ; the move left is the decay (1e-4 of the weight), far under lr's 2e-4
+    xor ecx, ecx
+    mov edx, 2 * TVD
+    call moved
+    vcomiss xmm0, [c_small]
+    check b, "emb_eps=1e3 all but stops E and U"
+    mov rdx, [rn]
+    lea rcx, [rdx-5*128]
+    call moved
+    near c_r1e, m_r2n
+    lea rcx, [u_r3]
+    call stepped
+    call idle
+    test edx, edx
+    setnz cl
+    test eax, eax
+    setz al
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_r3d]
+    call t_ok
+    add rsp, 40
+    ret
 
 ; rcx = a set (see set_bf)
 round:

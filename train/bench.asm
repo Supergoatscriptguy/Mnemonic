@@ -202,6 +202,8 @@ setup_model:
     hdrf MD_F, CK_F
     hdrf MD_V, CK_V
     hdrf MD_T, CK_T
+    hdrf MD_UNTIED, CK_UNTIED
+    hdrf MD_ENORM, CK_ENORM
     ; rows are 512 at most, so a long ctx model needn't pay for its ctx here
     cmp qword [mdl+MD_T], 2048
     jbe .ctx

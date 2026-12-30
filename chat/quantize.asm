@@ -26,6 +26,8 @@ align 8
 c_rope   dq 10000.0
 c_mb     dq 9.5367431640625e-07
 
+e_tables db "that checkpoint has untied=1 or embed_norm=1, which quantize can't read yet", 0
+
 section .bss
 alignb 8
 hdr      resb MF_SIZE
@@ -89,6 +91,12 @@ start:
     mov rcx, CK_MAGIC_V
     cmp [rax+CK_MAGIC], rcx
     jne .badck
+    mov rcx, [rax+CK_UNTIED]
+    or rcx, [rax+CK_ENORM]
+    jz .oldtab
+    lea rcx, [e_tables]
+    call fatal
+.oldtab:
     mov rcx, [rax+CK_L]
     mov [L], rcx
     mov rcx, [rax+CK_D]

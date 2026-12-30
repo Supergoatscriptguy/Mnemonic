@@ -4,7 +4,10 @@
 ; first step). then the first step again, bit for bit. all of it once with one layer,
 ; and once with two under fp8 keeping only E's bf16 copy (the second layer's offsets,
 ; and the fp8 weight copies following muon's step). and one layer with f32 moments
-; (muon=1 without adam16)
+; (muon=1 without adam16).
+; then the settings on top (muon_ema, muon_wd, muon_cautious, muon_wd_end, matrix_lr):
+; with muon_steps=0 nothing but elementwise math and one sum is left, so the cpu can
+; be bit for bit, the sum added in the order sumsq and colsum add it
 ; uses: gpu\cuda gpu\kernels model\model
 default rel
 bits 64
@@ -26,7 +29,11 @@ SMAX  equ TD
 
 section .rdata
 align 8
+section .data
+align 8
 opt     dq 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0      ; lr, b1, b2, eps, wd, clip
+section .rdata
+align 8
 c_gstd  dq 1e-2                 ; big enough that clipping kicks in
 c_beta  dd 0.95
 c_one   dd 1.0
@@ -37,6 +44,57 @@ c_nb    dd -4.7750
 c_nc    dd 2.0315
 c_mscl  dq 0.2
 c_done  dq 1.0
+opt0    dq 1e-2, 0.9, 0.95, 1e-8, 0.1, 0.0      ; no clipping: its factor comes from a sum
+c_beta0 dq 0.85
+c_beta1 dq 0.95
+c_bstp  dq 300.0
+c_bmom  dd 0.85, 0.9, 0.95      ; mom(t) at steps 0, 150 and 450 of a 300 step warmup
+c_wdf   dq 1.0, 0.85, 0.55      ; and 1 - t/1000 there
+steps   dq 0, 150, 450
+align 8
+; name, ema, nesterov, cautious, falling wd, muon_wd (0: wd), matrix_lr, the
+; schedule's multiplier
+%macro case 8
+    dq %1, %2, %3, %4, %5
+    dq __?float64?__(%6), __?float64?__(%7), __?float64?__(%8)
+%endmacro
+CS_NAME equ 0
+CS_EMA  equ 8
+CS_NEST equ 16
+CS_CAUT equ 24
+CS_END  equ 32
+CS_WD   equ 40
+CS_MLR  equ 48
+CS_MULT equ 56
+CS_SIZE equ 64
+cases:
+    case n_off, 0, 1, 0, 0, 0.0, 0.0, 1.0
+    case n_ema, 1, 1, 0, 0, 0.0, 0.0, 1.0
+    case n_emap, 1, 0, 0, 0, 0.0, 0.0, 1.0
+    case n_wd, 0, 1, 0, 0, 8.0, 0.0, 1.0
+    case n_caut, 0, 1, 1, 0, 8.0, 0.0, 1.0
+    case n_caut1, 0, 1, 1, 0, 0.0, 0.0, 1.0
+    case n_end, 0, 1, 0, 1, 8.0, 0.0, 1.0
+    case n_end1, 0, 1, 0, 1, 0.0, 0.0, 1.0
+    case n_mlr, 0, 1, 0, 0, 0.0, 0.02, 0.5
+casex:
+    case n_all, 1, 1, 1, 1, 8.0, 0.02, 0.5
+    dq 0
+n_off   db "all off", 0
+n_ema   db "muon_ema", 0
+n_emap  db "muon_ema without nesterov", 0
+n_wd    db "muon_wd", 0
+n_caut  db "muon_wd, cautious", 0
+n_caut1 db "cautious on plain wd", 0
+n_end   db "muon_wd falling", 0
+n_end1  db "wd falling", 0
+n_mlr   db "matrix_lr, square, tall and wide", 0
+n_all   db "all of them", 0
+s_case  db "    ", 0
+m_bits  db "weights and momentum bit for bit at steps 0, 150 and 450", 0
+m_tabs  db "E and the norms: the same bytes as with everything off", 0
+m_both  db "the cautious mask fell both ways", 0
+
 align 16
 c_abs   dd 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff
 ; (offset, rows, cols) of every muon block
@@ -83,6 +141,24 @@ coef    resd 1                  ; clip factor, f32
 nlrwd   resd 1                  ; -lr wd
 nlrsc   resd 1
 worst   resq 1
+; what the reference does
+r_ema   resd 1
+r_nest  resd 1
+r_caut  resd 1
+r_mom   resd 1                  ; this step's momentum, f32
+r_wd    resq 1                  ; this step's decay
+r_mlr   resq 1                  ; matrix_lr * multiplier, 0 = lr * 0.2 sqrt(long side)
+r_steps resq 1
+ndecay  resq 1                  ; weights the cautious mask decayed,
+nheld   resq 1                  ; and the ones it didn't
+nlrsc_  resd 1
+nwd_    resd 1
+acc     resd 256                ; sumsq's threads, one block of them
+red     resd 8
+hoff    resd NPMAX              ; step 0 with everything off
+hprev   resd NPMAX
+hnow    resd NPMAX
+bad     resq 1
 
 section .text
 
@@ -94,6 +170,7 @@ start:
     xor ecx, ecx
     call pool_init
     call model_config           ; no config: the muon defaults
+    call plain_ref
     say "one layer", 13, 10
     mov ecx, 1
     call run
@@ -108,10 +185,39 @@ start:
     mov dword [f32m], 1
     mov ecx, 1
     call run
+    say "muon's settings, muon_steps=0", 13, 10
+    mov dword [f32m], 0
+    call offstep
+    lea rsi, [cases]
+.cs:
+    cmp qword [rsi+CS_NAME], 0
+    je .f32
+    call piece
+    add rsi, CS_SIZE
+    jmp .cs
+.f32:
+    say "  f32 moments", 13, 10
+    mov dword [f32m], 1
+    call offstep
+    lea rsi, [casex]
+    call piece
     jmp t_done
 
-; ecx = layers
-run:
+; the reference as the plain muon=1 runs want it
+plain_ref:
+    mov dword [r_ema], 0
+    mov dword [r_nest], 1
+    mov dword [r_caut], 0
+    mov eax, [c_beta]
+    mov [r_mom], eax
+    mov rax, [opt+OP_WD]
+    mov [r_wd], rax
+    mov qword [r_mlr], 0
+    mov qword [r_steps], 5
+    ret
+
+; ecx = layers. the model, its weights and two gradients
+setup:
     push rbx
     sub rsp, 32
     mov [nl], rcx
@@ -173,7 +279,15 @@ run:
     add rax, rax
     cmp rbx, rax
     jb .g
+    add rsp, 32
+    pop rbx
+    ret
 
+; ecx = layers
+run:
+    push rbx
+    sub rsp, 32
+    call setup
     lea rcx, [hw0]
     call get_w
     lea rcx, [hg]
@@ -387,20 +501,345 @@ floss:
 
 ; rcx = the gradient, rdx = the step number
 gpu_step:
+    lea r8, [opt]
+gpu_step_with:                  ; r8 = the settings
     push rbx
-    sub rsp, 32
+    push rsi
+    sub rsp, 40
     mov rbx, rdx
+    mov rsi, r8
     mov rdx, rcx
     mov rcx, [d_grad]
     mov r8, [np]
     shl r8, 2
     call gpu_up
-    lea rcx, [opt]
+    mov rcx, rsi
     mov rdx, rbx
     call model_step
     call gpu_sync
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; a fresh model and its step 0 with every setting off, into hoff
+offstep:
+    sub rsp, 40
+    mov ecx, 1
+    call setup
+    lea rcx, [hw0]
+    call get_w
+    mov qword [mn_steps], 0
+    mov dword [mn_ema], 0
+    mov dword [mn_nest], 1
+    mov dword [mn_caut], 0
+    mov dword [mn_wdend], 0
+    mov qword [mn_wd], 0
+    mov qword [mn_matlr], 0
+    lea rcx, [hg]
+    mov edx, 1
+    lea r8, [opt0]
+    call gpu_step_with
+    lea rcx, [hoff]
+    call get_w
+    add rsp, 40
+    ret
+
+; rsi = a case. three steps from the same start, each redone on the cpu
+piece:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    lea rcx, [s_case]
+    call print_z
+    mov rcx, [rsi+CS_NAME]
+    call print_z
+    say 13, 10
+    mov eax, [rsi+CS_EMA]
+    mov [mn_ema], eax
+    mov [r_ema], eax
+    mov eax, [rsi+CS_NEST]
+    mov [mn_nest], eax
+    mov [r_nest], eax
+    mov eax, [rsi+CS_CAUT]
+    mov [mn_caut], eax
+    mov [r_caut], eax
+    mov eax, [rsi+CS_END]
+    mov [mn_wdend], eax
+    mov rax, [rsi+CS_WD]
+    mov [mn_wd], rax
+    mov rax, [rsi+CS_MLR]
+    mov [mn_matlr], rax
+    mov rax, [rsi+CS_MULT]
+    mov [mn_mult], rax
+    movsd xmm0, [rsi+CS_MLR]
+    mulsd xmm0, [rsi+CS_MULT]
+    movsd [r_mlr], xmm0
+    mov rax, [c_beta0]
+    mov [mn_beta0], rax
+    mov rax, [c_beta1]
+    mov [mn_beta], rax
+    mov rax, [c_bstp]
+    mov [mn_bsteps], rax
+    mov qword [mn_total], 1000
+    mov qword [mn_steps], 0
+    mov qword [r_steps], 0
+    xor eax, eax
+    mov [bad], rax
+    mov [ndecay], rax
+    mov [nheld], rax
+
+    ; back to the start
+    mov rcx, [d_params]
+    lea rdx, [hw0]
+    mov r8, [np]
+    shl r8, 2
+    call gpu_up
+    call model_cast
+    call model_adam0
+    lea rdi, [hm]
+    mov ecx, NPMAX
+    xor eax, eax
+    rep stosd
+
+    xor ebx, ebx
+.step:
+    lea rcx, [hprev]
+    call get_w
+    ; what the step should use
+    mov eax, [c_beta]
+    cmp dword [r_ema], 0
+    je .mom
+    lea rax, [c_bmom]
+    mov eax, [rax+rbx*4]
+.mom:
+    mov [r_mom], eax
+    movsd xmm0, [rsi+CS_WD]
+    xorpd xmm1, xmm1
+    ucomisd xmm0, xmm1
+    jne .own
+    movsd xmm0, [opt0+OP_WD]
+.own:
+    cmp dword [rsi+CS_END], 0
+    je .wd
+    lea rax, [c_wdf]
+    mulsd xmm0, [rax+rbx*8]
+.wd:
+    movsd [r_wd], xmm0
+    ; the two gradients by turns, so the momentum has something to average
+    lea rcx, [hg]
+    test ebx, 1
+    jz .g
+    mov rcx, [phg2]
+.g:
+    mov [pg], rcx
+    lea rax, [steps]
+    mov rdx, [rax+rbx*8]
+    inc rdx
+    lea r8, [opt0]
+    call gpu_step_with
+    lea rcx, [hnow]
+    call get_w
+    lea rax, [hprev]
+    mov [pw], rax
+    mov dword [adamon], 0
+    call reference_with0
+    call count_bad
+    test ebx, ebx
+    jnz .next
+    ; E and the norms don't see any of this
+    push rsi
+    lea rsi, [hnow]
+    lea rdi, [hoff]
+    mov ecx, E
+    repe cmpsd
+    sete al
+    mov rcx, [ndec]
+    lea rsi, [hnow]
+    lea rsi, [rsi+rcx*4]
+    lea rdi, [hoff]
+    lea rdi, [rdi+rcx*4]
+    mov rcx, [np]
+    sub rcx, [ndec]
+    repe cmpsd
+    sete dl
+    pop rsi
+    and al, dl
+    movzx ecx, al
+    lea rdx, [m_tabs]
+    call t_ok
+.next:
+    inc ebx
+    cmp ebx, 3
+    jb .step
+
+    cmp qword [bad], 0
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_bits]
+    call t_ok
+    cmp dword [r_caut], 0
+    je .out
+    cmp qword [ndecay], 0
+    setne al
+    cmp qword [nheld], 0
+    setne cl
+    and cl, al
+    movzx ecx, cl
+    lea rdx, [m_both]
+    call t_ok
+.out:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+reference_with0:
+    push rbx
+    sub rsp, 32
+    ; reference() reads lr and clip from [opt]: borrow it for opt0's
+    mov rbx, [opt+OP_CLIP]
+    mov qword [opt+OP_CLIP], 0
+    call reference
+    mov [opt+OP_CLIP], rbx
     add rsp, 32
     pop rbx
+    ret
+
+; adds to [bad] every muon weight of hnow that isn't hwx's bits, and every momentum
+; value on the card that isn't hm's
+count_bad:
+    push rsi
+    push rdi
+    sub rsp, 40
+    lea rcx, [hmg]
+    mov rdx, [d_adm]
+    mov r8, [ndec]
+    sub r8, E
+    cmp dword [f32m], 0
+    je .bf
+    add rdx, E * 4
+    shl r8, 2
+    jmp .down
+.bf:
+    add rdx, E * 2
+    add r8, r8
+.down:
+    call gpu_down
+    mov rcx, E
+    lea rsi, [hnow]
+    lea rdi, [hwx]
+.w:
+    mov eax, [rsi+rcx*4]
+    cmp eax, [rdi+rcx*4]
+    je .wok
+    inc qword [bad]
+.wok:
+    inc rcx
+    cmp rcx, [ndec]
+    jb .w
+    xor ecx, ecx
+    lea rsi, [hmg]
+    lea rdi, [hm]
+.m:
+    cmp dword [f32m], 0
+    jne .m32
+    movzx eax, word [rsi+rcx*2]
+    mov edx, [rdi+rcx*4+E*4]
+    shr edx, 16
+    jmp .mc
+.m32:
+    mov eax, [rsi+rcx*4]
+    mov edx, [rdi+rcx*4+E*4]
+.mc:
+    cmp eax, edx
+    je .mok
+    inc qword [bad]
+.mok:
+    inc rcx
+    mov rax, [ndec]
+    sub rax, E
+    cmp rcx, rax
+    jb .m
+    add rsp, 40
+    pop rdi
+    pop rsi
+    ret
+
+; rcx = floats, rdx = count. xmm0 = the sum of their squares, added like muon_block
+; does it: sumsq's 256 blocks of 256 threads (each warp by butterfly, the warps in
+; order), then colsum over the blocks
+gsumsq:
+    xor r8d, r8d                ; block
+    pxor xmm0, xmm0             ; colsum's
+.b:
+    xor r9d, r9d                ; thread
+.t:
+    pxor xmm1, xmm1
+    mov eax, r8d
+    shl eax, 8
+    add eax, r9d
+.i:
+    cmp rax, rdx
+    jae .id
+    movss xmm2, [rcx+rax*4]
+    vfmadd231ss xmm1, xmm2, xmm2
+    add rax, 65536
+    jmp .i
+.id:
+    lea rax, [acc]
+    movss [rax+r9*4], xmm1
+    inc r9d
+    cmp r9d, 256
+    jb .t
+    ; a butterfly ends with every lane at the pairwise tree's sum, lane 0 will do
+    xor r9d, r9d                ; warp
+.wp:
+    mov r10d, 16
+.o:
+    xor r11d, r11d
+.l:
+    mov eax, r9d
+    shl eax, 5
+    add eax, r11d
+    push rdx
+    mov edx, eax
+    add edx, r10d
+    push rcx
+    lea rcx, [acc]
+    movss xmm1, [rcx+rax*4]
+    addss xmm1, [rcx+rdx*4]
+    movss [rcx+rax*4], xmm1
+    pop rcx
+    pop rdx
+    inc r11d
+    cmp r11d, r10d
+    jb .l
+    shr r10d, 1
+    jnz .o
+    mov eax, r9d
+    shl eax, 5
+    lea r10, [acc]
+    mov eax, [r10+rax*4]
+    lea r10, [red]
+    mov [r10+r9*4], eax
+    inc r9d
+    cmp r9d, 8
+    jb .wp
+    movss xmm1, [red]
+    mov eax, 1
+.r:
+    lea r10, [red]
+    addss xmm1, [r10+rax*4]
+    inc eax
+    cmp eax, 8
+    jb .r
+    addss xmm0, xmm1
+    inc r8d
+    cmp r8d, 256
+    jb .b
     ret
 
 ; xmm0 = the worst muon block's |gpu - cpu| / |cpu step|
@@ -498,8 +937,12 @@ reference:
     sqrtss xmm0, xmm0
     addss xmm0, [c_eps6]
     movss xmm1, [c_one]
+    cmp qword [opt+OP_CLIP], 0
+    je .coef
+    cvtsd2ss xmm1, [opt+OP_CLIP]
     divss xmm1, xmm0
     minss xmm1, [c_one]
+.coef:
     movss [coef], xmm1
     ; -lr wd
     cvtsd2ss xmm0, [opt+OP_LR]
@@ -639,8 +1082,8 @@ ref_block:
     mov rax, r12
     imul rax, r13
     mov [rsp+32], rax
-    ; m = beta m + g (kept in bf16), x = g + beta m from before the rounding, |x|^2
-    xorpd xmm3, xmm3
+    ; m = beta m + g, or beta m + (1-beta) g with ema (kept in bf16), x from before
+    ; the rounding: g + beta m, or g + beta (m - g), or m without nesterov
     xor ecx, ecx
 .x:
     mov rax, [pg]
@@ -651,7 +1094,13 @@ ref_block:
     lea r8, [r8+rbx*4]
     movss xmm1, [r8+rcx*4]
     movaps xmm0, xmm2
-    vfmadd231ss xmm0, xmm1, [c_beta]
+    cmp dword [r_ema], 0
+    je .sum
+    movss xmm0, [c_one]
+    subss xmm0, [r_mom]
+    mulss xmm0, xmm2                    ; (1-beta) g
+.sum:
+    vfmadd231ss xmm0, xmm1, [r_mom]
     movaps xmm4, xmm0
     call rbf32
     cmp dword [f32m], 0
@@ -659,16 +1108,29 @@ ref_block:
     movd eax, xmm4
 .bfm:
     mov [r8+rcx*4], eax
-    vfmadd231ss xmm2, xmm4, [c_beta]
+    cmp dword [r_nest], 0
+    jne .nest
+    movaps xmm2, xmm4
+    jmp .xs
+.nest:
+    cmp dword [r_ema], 0
+    jne .look
+    vfmadd231ss xmm2, xmm4, [r_mom]
+    jmp .xs
+.look:
+    movaps xmm0, xmm4
+    subss xmm0, xmm2
+    vfmadd231ss xmm2, xmm0, [r_mom]
+.xs:
     lea rax, [gr]
     movss [rax+rcx*4], xmm2
-    cvtss2sd xmm1, xmm2
-    mulsd xmm1, xmm1
-    addsd xmm3, xmm1
     inc ecx
     cmp rcx, [rsp+32]
     jb .x
-    cvtsd2ss xmm3, xmm3
+    lea rcx, [gr]
+    mov rdx, [rsp+32]
+    call gsumsq
+    movss xmm3, xmm0
     sqrtss xmm3, xmm3
     addss xmm3, [c_eps7]
     movss xmm4, [c_one]
@@ -687,7 +1149,8 @@ ref_block:
 
     mov qword [rsp+40], 0
 .it:
-    cmp qword [rsp+40], 5
+    mov rax, [rsp+40]
+    cmp rax, [r_steps]
     jae .upd
     ; A = gram matrix of the short side
     xor esi, esi                ; i
@@ -830,25 +1293,56 @@ ref_block:
     inc qword [rsp+40]
     jmp .it
 .upd:
-    ; -lr 0.2 sqrt(long side)
+    ; -lr 0.2 sqrt(long side), or with matrix_lr its own lr sqrt(max(1, rows/cols))
+    ; and X as it is. -lr wd either way, with the lr that's in use
+    cmp qword [r_mlr], 0
+    jne .mlr
     cvtsi2sd xmm0, r15
     sqrtsd xmm0, xmm0
     mulsd xmm0, [c_mscl]
     cvtsd2ss xmm0, xmm0
     cvtsd2ss xmm1, [opt+OP_LR]
+    jmp .rates
+.mlr:
+    cvtsi2sd xmm2, r12
+    cvtsi2sd xmm0, r13
+    divsd xmm2, xmm0
+    maxsd xmm2, [c_done]
+    sqrtsd xmm2, xmm2
+    mulsd xmm2, [r_mlr]
+    cvtsd2ss xmm1, xmm2
+    movss xmm0, [c_one]
+.rates:
     mulss xmm0, xmm1
-    pxor xmm1, xmm1
-    subss xmm1, xmm0
-    movss [nlrsc], xmm1
+    pxor xmm2, xmm2
+    subss xmm2, xmm0
+    movss [nlrsc], xmm2
+    cvtsd2ss xmm0, [r_wd]
+    mulss xmm0, xmm1
+    pxor xmm2, xmm2
+    subss xmm2, xmm0
+    movss [nlrwd], xmm2
     xor ecx, ecx
 .w:
     lea rax, [hwx]
     lea rax, [rax+rbx*4]
     movss xmm0, [rax+rcx*4]
     movaps xmm2, xmm0
-    vfmadd231ss xmm0, xmm2, [nlrwd]     ; w - lr wd w
     lea rdx, [gx]
     movss xmm1, [rdx+rcx*4]
+    cmp dword [r_caut], 0
+    je .dec
+    movaps xmm3, xmm1
+    mulss xmm3, xmm0                    ; the old w
+    pxor xmm4, xmm4
+    comiss xmm3, xmm4
+    jae .dec
+    inc qword [nheld]
+    jmp .st
+.dec:
+    inc qword [ndecay]
+    vfmadd231ss xmm0, xmm2, [nlrwd]     ; w - lr wd w
+.st:
     vfmadd231ss xmm0, xmm1, [nlrsc]
     movss [rax+rcx*4], xmm0
     inc ecx

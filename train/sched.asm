@@ -3,7 +3,7 @@ default rel
 bits 64
 %include "lib.inc"
 
-global lrat, sched_cfg, sched_down, lr, minlr, warmup, total, linear
+global lrat, lrmul, sched_cfg, sched_down, lr, minlr, warmup, total, linear
 
 section .rdata
 align 8
@@ -66,11 +66,20 @@ sched_cfg:
     lea rcx, [e_sched]
     call fatal
 
-; rcx = step index. xmm0 = its learning rate. linear warmup first, then either
-; a cosine down to min_lr * lr at the last step, or (linear) flat and then a
-; straight line down to it over the last warmdown of the run.
-; it only depends on k and the settings, so there's nothing to checkpoint
+; rcx = step index. xmm0 = its learning rate
 lrat:
+    sub rsp, 40
+    call lrmul
+    mulsd xmm0, [lr]
+    add rsp, 40
+    ret
+
+; rcx = step index. xmm0 = the schedule's multiplier there, for rates other than
+; lr (matrix_lr). linear warmup first, then either a cosine down to min_lr at the
+; last step, or (linear) flat and then a straight line down to it over the last
+; warmdown of the run.
+; it only depends on k and the settings, so there's nothing to checkpoint
+lrmul:
     sub rsp, 40
     cmp rcx, [warmup]
     jae .after
@@ -78,7 +87,6 @@ lrat:
     cvtsi2sd xmm0, rax
     cvtsi2sd xmm1, qword [warmup]
     divsd xmm0, xmm1
-    mulsd xmm0, [lr]
     add rsp, 40
     ret
 .after:
@@ -121,7 +129,6 @@ lrat:
     subsd xmm1, [minlr]
     mulsd xmm0, xmm1
     addsd xmm0, [minlr]
-    mulsd xmm0, [lr]
     add rsp, 40
     ret
 

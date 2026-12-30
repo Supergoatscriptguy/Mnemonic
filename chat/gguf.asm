@@ -118,6 +118,8 @@ align 8
 c_rope   dq 10000.0
 c_mb     dq 9.5367431640625e-07
 
+e_tables db "that checkpoint has untied=1 or embed_norm=1, which gguf can't read yet", 0
+
 section .bss
 alignb 8
 ck       resq 1                 ; the mapped checkpoint
@@ -197,6 +199,12 @@ start:
     mov rcx, CK_MAGIC_V
     cmp [rax+CK_MAGIC], rcx
     jne .badck
+    mov rcx, [rax+CK_UNTIED]
+    or rcx, [rax+CK_ENORM]
+    jz .oldtab
+    lea rcx, [e_tables]
+    call fatal
+.oldtab:
 %macro dim 2
     mov rcx, [rax+%2]
     mov [%1], rcx

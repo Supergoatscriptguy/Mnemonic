@@ -19,7 +19,7 @@ bits 64
 %include "train/train.inc"
 
 extern ck_reserve
-extern lrat, sched_cfg, sched_down, lr, minlr, warmup, total, linear
+extern lrat, lrmul, sched_cfg, sched_down, lr, minlr, warmup, total, linear
 extern ld_sample
 
 extern ExitProcess, SetThreadExecutionState, GetLocalTime
@@ -70,6 +70,13 @@ k_hours   db "hours", 0
 k_until   db "until", 0
 k_vramchk db "vram_check", 0
 k_vrows   db "val_rows", 0
+k_elr     db "embed_lr", 0
+k_ulr     db "unembed_lr", 0
+k_eb1     db "emb_b1", 0
+k_eb2     db "emb_b2", 0
+k_eeps    db "emb_eps", 0
+e_needu   db "embed_lr, unembed_lr, emb_b1, emb_b2 and emb_eps are the settings of two separate tables, they need untied=1", 0
+e_embb    db "adam16=1 needs emb_b1 and emb_b2 <= 0.99609375 (1 - 2^-8), like beta1 and beta2", 0
 e_vrows   db "val_rows has to fill whole micro-batches", 0
 k_lctx    db "long_ctx", 0
 k_ltok    db "long_tokens", 0
@@ -80,6 +87,21 @@ e_b2      db "adam16=1 needs beta2 <= 0.99609375 (1 - 2^-8): bf16 rounds a small
 e_b1      db "adam16=1 needs beta1 <= 0.99609375 (1 - 2^-8): bf16 rounds a smaller step of m away and old gradients never fade", 0
 e_mbeta   db "adam16=1 with muon=1 needs muon_beta <= 0.99609375 (1 - 2^-8): the momentum is bf16 too and a smaller decay is rounded away", 0
 e_toktok  db "that checkpoint was trained with a different tokenizer, pass its own with tok=", 0
+e_tokfile db "tok= (datasets\tokenizer.bin if not given) isn't the tokenizer that made the data, pass the data's own", 0
+e_emack   db "this run's checkpoints keep muon's momentum in the other form. carry on with the same muon_ema, or start a new run with init=", 0
+e_nomuon  db "muon_ema, muon_beta0, muon_beta_steps, muon_wd, muon_cautious, muon_wd_end and matrix_lr need muon=1", 0
+e_noema   db "muon_beta0 and muon_beta_steps are muon_ema=1's warmup", 0
+e_mrange  db "muon_ema=1 wants muon_beta and muon_beta0 in [0, 1) and muon_beta_steps >= 0, and muon_wd and matrix_lr can't be negative", 0
+e_matlr   db "matrix_lr replaces muon_lr and muon_scale, drop those", 0
+k_mbeta0  db "muon_beta0", 0
+k_mbsteps db "muon_beta_steps", 0
+k_mlr     db "muon_lr", 0
+k_mscale  db "muon_scale", 0
+s_ema     db ", ema momentum", 0
+s_mwd     db ", muon_wd ", 0
+s_caut    db ", cautious", 0
+s_wdend   db ", muon decay falling to 0", 0
+s_matlr   db ", matrix_lr ", 0
 e_adamck  db "this run's checkpoints were written without muon=1, adam's m is no momentum buffer. leave muon off, or start a new run with init=", 0
 e_tokdiff db "that checkpoint was trained with a different tokenizer than this data", 0
 e_tokold  db "that checkpoint doesn't say which tokenizer it had (the old ones all had datasets\tokenizer.bin) and this data is from another one. forcetok=1 takes it anyway", 0
@@ -87,7 +109,7 @@ s_notgt   db "  stopped: not one target token (chat data with nothing marked?) i
 ; the settings that are text. every other one in k_known has to be a number, so a
 ; new text setting goes here too
 k_text    db "data", 0, "val", 0, "run", 0, "tok", 0, "prompt", 0, "gen", 0, "init", 0
-          db "sched", 0, 0
+          db "sched", 0, "muon_wd_end", 0, "init_style", 0, 0
 e_notnum  db "error: not a number (in the .cfg or on the command line): ", 0
 s_eq      db "=", 0
 ; every setting bin\train reads (here, train\sched.asm and model_config). anything
@@ -102,7 +124,11 @@ k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup",
           db "n_layer", 0, "d_model", 0, "n_head", 0, "n_kv_head", 0, "ffn", 0, "vocab", 0, "ctx", 0
           db "micro", 0, "rope_base", 0, "streams", 0, "fp8", 0, "adam16", 0, "recompute", 0
           db "muon", 0, "muon_beta", 0, "muon_scale", 0, "muon_lr", 0, "muon_nesterov", 0
-          db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, "forcetok", 0, 0
+          db "muon_steps", 0, "save_bg", 0, "head_targets", 0, "fp8_logits", 0, "forcetok", 0
+          db "muon_ema", 0, "muon_beta0", 0, "muon_beta_steps", 0, "muon_wd", 0
+          db "muon_cautious", 0, "muon_wd_end", 0, "matrix_lr", 0
+          db "untied", 0, "embed_norm", 0, "init_style", 0, "embed_lr", 0, "unembed_lr", 0
+          db "emb_b1", 0, "emb_b2", 0, "emb_eps", 0, 0
 e_unknown db "error: unknown setting (in the .cfg or on the command line): ", 0
 e_bare    db "error: one preset name, everything else is key=value. not: ", 0
 s_good    db ". the last good checkpoint is step ", 0
@@ -162,6 +188,11 @@ opt       resb OP_SIZE
 mb        resb MB_SIZE
 rng       resb RNG_SIZE
 hdr       resb CK_SIZE
+; the tables' own rates, 0 in has_ = the run's rate and wd
+elr       resq 1
+ulr       resq 1
+has_elr   resq 1
+has_ulr   resq 1
 ; settings
 batch     resq 1
 ntokens   resq 1
@@ -530,6 +561,103 @@ phase_check:
     lea rcx, [e_ltok]
     call fatal
 
+; nanochat's muon settings: none of them may be quietly ignored
+muon_check:
+    push rbx
+    sub rsp, 32
+    ; ebx: 1 = a warmup key is there, 2 = any of the others
+    xor ebx, ebx
+    lea rcx, [k_mbeta0]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz .k1
+    or ebx, 1
+.k1:
+    lea rcx, [k_mbsteps]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz .k2
+    or ebx, 1
+.k2:
+    mov eax, [mn_ema]
+    or eax, [mn_caut]
+    or eax, [mn_wdend]
+    mov rcx, [mn_wd]
+    or rcx, [mn_matlr]
+    add rcx, rcx                ; -0.0 is off too
+    or rax, rcx
+    jz .k3
+    or ebx, 2
+.k3:
+    cmp dword [mdl_muon], 0
+    jne .muon
+    test ebx, ebx
+    jz .out
+    lea rcx, [e_nomuon]
+    call fatal
+.muon:
+    test ebx, 1
+    jz .w
+    cmp dword [mn_ema], 0
+    jne .w
+    lea rcx, [e_noema]
+    call fatal
+.w:
+    xorpd xmm0, xmm0
+    movsd xmm1, [mn_wd]
+    comisd xmm1, xmm0
+    jb .range
+    movsd xmm1, [mn_matlr]
+    comisd xmm1, xmm0
+    jb .range
+    je .ema
+    lea rcx, [k_mlr]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jnz .both
+    lea rcx, [k_mscale]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jnz .both
+.ema:
+    cmp dword [mn_ema], 0
+    je .out
+    xorpd xmm0, xmm0
+    movsd xmm1, [mn_bsteps]
+    comisd xmm1, xmm0
+    jb .range
+    movsd xmm1, [mn_beta]
+    comisd xmm1, xmm0
+    jb .range
+    comisd xmm1, [c_one]
+    jae .range
+    movsd xmm1, [mn_beta0]
+    comisd xmm1, xmm0
+    jb .range
+    comisd xmm1, [c_one]
+    jae .range
+    ; bf16 momentum: the same limit as muon_beta, the warmup starts here
+    cmp dword [mdl_adam16], 0
+    je .out
+    comisd xmm1, [c_bmax]
+    jbe .out
+    lea rcx, [e_mbeta]
+    call fatal
+.out:
+    add rsp, 32
+    pop rbx
+    ret
+.range:
+    lea rcx, [e_mrange]
+    call fatal
+.both:
+    lea rcx, [e_matlr]
+    call fatal
+
 ; a step is batch rounded down to whole micro-batches, and those differ between
 ; the phases unless batch divides evenly at both lengths
 long_batch:
@@ -596,6 +724,7 @@ settings:
     lea rcx, [e_mbeta]
     call fatal
 .b2ok:
+    call muon_check
     cfgf opt+OP_EPS, k_eps, c_eps
     cfgf opt+OP_CLIP, k_clip, c_clip
     cfgi seed, k_seed, 1337
@@ -618,6 +747,7 @@ settings:
     cfgi slen, k_slen, 48
     cfgf temp, k_temp, c_temp
     cfgi topk, k_topk, 40
+    call table_settings
     mov rax, [topk]
     mov ecx, MAXK
     cmp rax, rcx
@@ -649,6 +779,7 @@ settings:
     xor edx, edx
     div rcx
     mov [total], rax
+    mov [mn_total], rax
     cfgi evalm, k_eval, 0
     cfgi newctx, k_newctx, 0
     cfgf hours, k_hours, c_zerof
@@ -716,6 +847,90 @@ settings:
 .badr:
     lea rcx, [e_vrows]
     call fatal
+
+; embed_lr= unembed_lr= (absolute rates, times the schedule's multiplier) and
+; emb_b1= emb_b2= emb_eps=. any of them gives E and U their own adam launches
+%macro given 2                  ; key, where to go without it
+    lea rcx, [%1]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jz %2
+    mov dword [mdl_tabs], 1
+%endmacro
+table_settings:
+    sub rsp, 40
+    mov dword [mdl_tabs], 0
+    mov qword [has_elr], 0
+    mov qword [has_ulr], 0
+    movsd xmm0, [opt+OP_B1]
+    movsd [tabs+TB_E+OP_B1], xmm0
+    movsd xmm0, [opt+OP_B2]
+    movsd [tabs+TB_E+OP_B2], xmm0
+    movsd xmm0, [opt+OP_EPS]
+    movsd [tabs+TB_E+OP_EPS], xmm0
+    given k_elr, .ulr
+    mov qword [has_elr], 1
+    cfgf elr, k_elr, c_zerof
+.ulr:
+    given k_ulr, .b1
+    mov qword [has_ulr], 1
+    cfgf ulr, k_ulr, c_zerof
+.b1:
+    given k_eb1, .b2
+    cfgf tabs+TB_E+OP_B1, k_eb1, c_b1
+.b2:
+    given k_eb2, .eps
+    cfgf tabs+TB_E+OP_B2, k_eb2, c_b2
+.eps:
+    given k_eeps, .all
+    cfgf tabs+TB_E+OP_EPS, k_eeps, c_eps
+.all:
+    cmp dword [mdl_tabs], 0
+    je .out
+    cmp qword [mdl+MD_UNTIED], 0
+    je .tied
+    cmp dword [mdl_adam16], 0
+    je .same
+    movsd xmm0, [tabs+TB_E+OP_B1]
+    maxsd xmm0, [tabs+TB_E+OP_B2]
+    comisd xmm0, [c_bmax]
+    ja .high
+.same:
+    movsd xmm0, [tabs+TB_E+OP_B1]
+    movsd [tabs+TB_U+OP_B1], xmm0
+    movsd xmm0, [tabs+TB_E+OP_B2]
+    movsd [tabs+TB_U+OP_B2], xmm0
+    movsd xmm0, [tabs+TB_E+OP_EPS]
+    movsd [tabs+TB_U+OP_EPS], xmm0
+.out:
+    add rsp, 40
+    ret
+.tied:
+    lea rcx, [e_needu]
+    call fatal
+.high:
+    lea rcx, [e_embb]
+    call fatal
+
+; the tables' rates and weight decay for this step. a table with a rate of its
+; own isn't decayed. mn_mult is the step's multiplier, the one matrix_lr gets
+table_rates:
+%macro table 3                  ; its block, has_, its lr
+    movsd xmm0, [opt+OP_LR]
+    movsd xmm1, [opt+OP_WD]
+    cmp qword [%2], 0
+    je %%run
+    movsd xmm0, [%3]
+    mulsd xmm0, [mn_mult]
+    xorpd xmm1, xmm1
+%%run:
+    movsd [tabs+%1+OP_LR], xmm0
+    movsd [tabs+%1+OP_WD], xmm1
+%endmacro
+    table TB_E, has_elr, elr
+    table TB_U, has_ulr, ulr
+    ret
 
 buffers:
     push rbx
@@ -898,6 +1113,32 @@ tok_match:
     add rsp, 40
     ret
 
+; samples and the val text go through tok='s file, so it has to be the data's.
+; forcetok=1 (ecx = 1, resumes only) lets an old run through as before. gen= goes
+; by tok= alone, whatever the data is
+tok_data:
+    sub rsp, 40
+    cmp qword [ld_sample], 0
+    jne .ok
+    cmp qword [ld_hash], 0      ; no telling
+    je .ok
+    mov rax, [tok_hash]
+    cmp rax, [ld_hash]
+    je .ok
+    test ecx, ecx
+    jz .bad
+    lea rcx, [k_force]
+    xor edx, edx
+    call cfg_int
+    test rax, rax
+    jnz .ok
+.bad:
+    lea rcx, [e_tokfile]
+    call fatal
+.ok:
+    add rsp, 40
+    ret
+
 ; newest checkpoint, or fresh weights
 resume:
     sub rsp, 40
@@ -914,6 +1155,8 @@ resume:
     lea rdx, [hdr]
     call ck_load
     call tok_match
+    mov ecx, 1
+    call tok_data
     ; adam would read v = 0 for every matrix muon had, and wreck the weights. the
     ; other way round muon would take adam's m for its momentum
     cmp qword [hdr+CK_MUON], 0
@@ -928,6 +1171,15 @@ resume:
     lea rcx, [e_adamck]
     call fatal
 .mok:
+    ; a sum read as an average (or back) is 1/(1-beta) off
+    cmp dword [mdl_muon], 0
+    je .form
+    mov eax, [mn_ema]
+    cmp [hdr+CK_MUONEMA], rax
+    je .form
+    lea rcx, [e_emack]
+    call fatal
+.form:
     mov rax, [hdr+CK_STEP]
     mov [step], rax
     mov [good], rax
@@ -964,10 +1216,13 @@ resume:
     jz .random
     mov [rsp+32], rax
     mov dword [ck_anyctx], 1    ; weights only, any ctx will do
+    mov dword [ck_init], 1
     mov rcx, rax
     lea rdx, [hdr]
     call ck_load
     call tok_match
+    xor ecx, ecx
+    call tok_data
     call model_adam0
     say "  starting from the weights in "
     mov rcx, [rsp+32]
@@ -975,6 +1230,8 @@ resume:
     say 13, 10
     jmp .seeded
 .random:
+    xor ecx, ecx
+    call tok_data
     mov rcx, [seed]
     call model_init
 .seeded:
@@ -1116,7 +1373,27 @@ plan:
     cmp dword [mdl_muon], 0
     je .adam
     say ", muon on the layers"
+    call muon_says
 .adam:
+    cmp dword [mdl_tabs], 0
+    je .notabs
+    say ", E lr "
+    movsd xmm0, [elr]
+    cmp qword [has_elr], 0
+    jne .pe
+    movsd xmm0, [lr]
+.pe:
+    mov edx, 2
+    call print_sci
+    say ", U lr "
+    movsd xmm0, [ulr]
+    cmp qword [has_ulr], 0
+    jne .pu
+    movsd xmm0, [lr]
+.pu:
+    mov edx, 2
+    call print_sci
+.notabs:
     cmp dword [mdl_fp8l], 0
     je .nofl
     say ", fp8 logits"
@@ -1149,6 +1426,43 @@ plan:
     add rsp, 40
     pop rdi
     pop rsi
+    ret
+
+; the plan line's part about muon's settings, nothing when they're all off
+muon_says:
+    sub rsp, 40
+    cmp dword [mn_ema], 0
+    je .wd
+    lea rcx, [s_ema]
+    call print_z
+.wd:
+    cmp qword [mn_wd], 0
+    je .caut
+    lea rcx, [s_mwd]
+    call print_z
+    movsd xmm0, [mn_wd]
+    mov edx, 4
+    call print_fixed
+.caut:
+    cmp dword [mn_caut], 0
+    je .end
+    lea rcx, [s_caut]
+    call print_z
+.end:
+    cmp dword [mn_wdend], 0
+    je .lr
+    lea rcx, [s_wdend]
+    call print_z
+.lr:
+    cmp qword [mn_matlr], 0
+    je .out
+    lea rcx, [s_matlr]
+    call print_z
+    movsd xmm0, [mn_matlr]
+    mov edx, 2
+    call print_sci
+.out:
+    add rsp, 40
     ret
 
 ; gen mode: a few samples of the prompt from wherever the run got to, then exit.
@@ -1582,8 +1896,15 @@ launch:
     jmp .mb
 .opt:
     mov rcx, r12
+    call lrmul
+    movsd [mn_mult], xmm0
+    mov rcx, r12
     call lrat
     movsd [opt+OP_LR], xmm0
+    cmp dword [mdl_tabs], 0
+    je .step
+    call table_rates
+.step:
     lea rcx, [opt]
     lea rdx, [r12+1]
     call model_step
@@ -2360,8 +2681,18 @@ save:
     mov [hdr+CK_TOTAL], rax
     mov eax, [mdl_muon]
     mov [hdr+CK_MUON], rax
+    xor eax, eax
+    cmp dword [mdl_muon], 0
+    je .form
+    mov eax, [mn_ema]
+.form:
+    mov [hdr+CK_MUONEMA], rax
     mov rax, [ld_hash]
     mov [hdr+CK_TOKHASH], rax
+    mov rax, [mdl+MD_UNTIED]
+    mov [hdr+CK_UNTIED], rax
+    mov rax, [mdl+MD_ENORM]
+    mov [hdr+CK_ENORM], rax
     ; checkpoints\run\step_00001234.ckpt
     lea rcx, [msg]
     lea rdx, [ckpath]
