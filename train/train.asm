@@ -84,6 +84,12 @@ e_adamck  db "this run's checkpoints were written without muon=1, adam's m is no
 e_tokdiff db "that checkpoint was trained with a different tokenizer than this data", 0
 e_tokold  db "that checkpoint doesn't say which tokenizer it had (the old ones all had datasets\tokenizer.bin) and this data is from another one. forcetok=1 takes it anyway", 0
 s_notgt   db "  stopped: not one target token (chat data with nothing marked?) in step ", 0
+; the settings that are text. every other one in k_known has to be a number, so a
+; new text setting goes here too
+k_text    db "data", 0, "val", 0, "run", 0, "tok", 0, "prompt", 0, "gen", 0, "init", 0
+          db "sched", 0, 0
+e_notnum  db "error: not a number (in the .cfg or on the command line): ", 0
+s_eq      db "=", 0
 ; every setting bin\train reads (here, train\sched.asm and model_config). anything
 ; else is refused
 k_known   db "fast", 0, "batch", 0, "tokens", 0, "lr", 0, "min_lr", 0, "warmup", 0, "wd", 0
@@ -428,6 +434,20 @@ preset:
     mov rdx, rax
     call cfg_refuse
 .known:
+    lea rcx, [k_text]
+    call cfg_notnum
+    test rax, rax
+    jz .nums
+    mov rbx, rax
+    mov rsi, rdx
+    lea rcx, [e_notnum]
+    call print_z
+    mov rcx, rbx
+    call print_z
+    lea rcx, [s_eq]
+    mov rdx, rsi
+    call cfg_refuse
+.nums:
     add rsp, 40
     pop rsi
     pop rbx
@@ -966,6 +986,63 @@ resume:
     add rsp, 40
     ret
 
+; what the run was given, a key=value line each, the file's before the command
+; line's. goes on at rdi in msg, which gets written out whenever it's long
+log_cfg:
+    push rbx
+    push rsi
+    sub rsp, 40
+    xor ebx, ebx
+.line:
+    mov ecx, ebx
+    call cfg_line
+    test rax, rax
+    jz .done
+    mov [rsp+32], rdx
+    mov rsi, rax
+    call log_z
+    mov al, '='
+    stosb
+    mov rsi, [rsp+32]
+    call log_z
+    mov ax, 0x0a0d
+    stosw
+    inc ebx
+    jmp .line
+.done:
+    add rsp, 40
+    pop rsi
+    pop rbx
+    ret
+
+; rsi = text, onto msg at rdi. a line break inside a value turns into a space,
+; or a prompt could write what looks like a step line
+log_z:
+    sub rsp, 40
+.c:
+    lea rax, [msg+8000]         ; plain's half starts at 8192
+    cmp rdi, rax
+    jb .room
+    mov rcx, [logh]
+    lea rdx, [msg]
+    mov r8, rdi
+    sub r8, rdx
+    call file_write
+    lea rdi, [msg]
+.room:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, ' '
+    jae .put
+    mov al, ' '
+.put:
+    stosb
+    jmp .c
+.done:
+    add rsp, 40
+    ret
+
 plan:
     push rsi
     push rdi
@@ -1063,11 +1140,7 @@ plan:
     call fmt_dec
     mov rdi, rax
     emit 13, 10
-    ; checkpoints don't record this one, so the log does
-    cmp dword [mdl_fp8l], 0
-    je .lfl
-    emit "fp8_logits=1", 13, 10
-.lfl:
+    call log_cfg
     mov rcx, [logh]
     lea rdx, [msg]
     mov r8, rdi

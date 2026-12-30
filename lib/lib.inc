@@ -14,7 +14,7 @@ extern mem_alloc, mem_try, mem_free, arena_init, arena_alloc, arena_reset
 extern file_open, file_create, file_edit, file_append, file_read, file_write, file_size, file_flush, file_close
 extern file_read_all, file_map, file_unmap, file_replace, file_copy, file_delete, file_exists, make_dir, file_find
 ; args.asm
-extern args_init, argc, argv, cfg_load, cfg_args, cfg_str, cfg_int, cfg_float, cfg_unknown, cfg_refuse
+extern args_init, argc, argv, cfg_load, cfg_args, cfg_str, cfg_int, cfg_float, cfg_unknown, cfg_refuse, cfg_line, cfg_notnum
 ; time.asm
 extern time_init, time_now, time_since, qpc_freq
 ; rng.asm

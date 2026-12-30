@@ -29,7 +29,7 @@ bits 64
 %include "test/check.inc"
 
 extern CreateProcessA, WaitForSingleObject, GetExitCodeProcess, TerminateProcess, CloseHandle
-extern GetCurrentDirectoryA
+extern GetCurrentDirectoryA, RemoveDirectoryA
 
 section .rdata
 run_a    db "bin\train.exe tiny run=restest_a data=scratch\restest\*.tok", 0
@@ -128,6 +128,56 @@ s_badmsg db "state aren't numbers", 0
 m_kept   db "the good checkpoint is still there, unchanged", 0
 run_k    db "bin\train.exe tiny run=restest_k data=scratch\restest\*.tok lerning_rate=1", 0
 log_k    db "logs\restest_k.log", 0
+; the settings in the log. a fresh run and its resume: the file's, then ours, with
+; lr twice. and numbers and text in every shape that has to get through. the line
+; break in the prompt must not start a line of its own in the log
+%define S 'bin\train.exe tiny run=restest_set data=scratch\restest\*.tok prompt="Once', 10, 'step=9 C:\x *?" lr=1.6e-3 min_lr=0 tokens=5e9 seed=-1 clip=+1 temp=.7 wd=1E-1 until=2400 val_every=0 log_every=1 '
+run_set1 db S, "stop_at=1", 0
+run_set2 db S, "stop_at=2", 0
+pat_set  db "checkpoints\restest_set\*.ckpt", 0
+log_set  db "logs\restest_set.log", 0
+; train\tiny.cfg's lines, then the command line above
+%define NL 13, 10
+%define F1 "n_layer=2", NL, "d_model=128", NL, "n_head=2", NL, "n_kv_head=1", NL, "ffn=384", NL, "ctx=128", NL
+%define F2 "vocab=32768", NL, "micro=4", NL, "batch=1024", NL, "tokens=40960", NL, "lr=3e-3", NL, "warmup=5", NL
+%define F3 "val_every=20", NL, "val_batches=2", NL, "log_every=5", NL, "save_every=1000", NL, "save_minutes=0", NL
+%define F4 "keep=2", NL, "sample_len=16", NL
+%define C1 "run=restest_set", NL, "data=scratch\restest\*.tok", NL, "prompt=Once step=9 C:\x *?", NL, "lr=1.6e-3", NL
+%define C2 "min_lr=0", NL, "tokens=5e9", NL, "seed=-1", NL, "clip=+1", NL, "temp=.7", NL, "wd=1E-1", NL
+%define C3 "until=2400", NL, "val_every=0", NL, "log_every=1", NL
+set_1    db "start step=0", NL, F1, F2, F3, F4, C1, C2, C3, "stop_at=1", NL, 0
+set_2    db "start step=1", NL, F1, F2, F3, F4, C1, C2, C3, "stop_at=2", NL, 0
+s_step1  db 10, "step=1 ", 0
+s_step2  db 10, "step=2 ", 0
+m_set1   db "a fresh run's log has the settings under its start line", 0
+m_set2   db "and so has the resume's", 0
+; values that aren't numbers, each on its own and one from a preset file that the
+; command line overrides
+%define B "bin\train.exe tiny run=restest_bad data=scratch\restest\*.tok stop_at=1 "
+n_lr     db B, "lr=abc", 0
+n_warm   db B, "warmup=10x", 0
+n_muon   db B, "muon=true", 0
+n_seed   db B, "seed=", 0
+n_tok    db B, "tokens=5e9e", 0
+n_dot    db B, "lr=.", 0
+n_exp    db B, "warmup=5e", 0
+n_until  db B, "until=23:30", 0
+; a key that only starts like a text one, and something small after the number
+n_gen    db B, "gen_count=abc", 0
+n_comma  db B, "tokens=5,", 0
+n_space  db B, 0x22, "lr=1 ", 0x22, 0
+n_file   db "bin\train.exe ..\scratch\restest\badnum run=restest_bad stop_at=1 data=scratch\restest\*.tok warmup=5", 0
+badnum   db "scratch\restest\badnum.cfg", 0
+badn_add db 13, 10, "warmup = 10x", 13, 10
+BADNLEN  equ $ - badn_add
+align 8
+notnums  dq n_lr, n_warm, n_muon, n_seed, n_tok, n_dot, n_exp, n_until, n_gen, n_comma, n_space
+         dq n_file, 0
+pat_bad  db "checkpoints\restest_bad\*.ckpt", 0
+dir_bad  db "checkpoints\restest_bad", 0
+log_bad  db "logs\restest_bad.log", 0
+m_nan    db "refused with exit code 1, no log and no checkpoint folder", 0
+
 ; the guard's parts one at a time. p resumes from the good checkpoint with one thing
 ; poisoned in it, q is a chat file with nothing to learn: loss 0/0, gradients 0
 s_dir_p  db "checkpoints\restest_p", 0
@@ -387,6 +437,10 @@ start:
     call diverging
     say "a misspelled setting", 13, 10
     call misspelled
+    say "the settings in the log", 13, 10
+    call logged_set
+    say "a number that isn't one", 13, 10
+    call notnumbers
     say "the guard, part by part", 13, 10
     call gnorm_only
     call v_only
@@ -676,6 +730,126 @@ misspelled:
     test eax, eax
     check z, "before the run so much as opens its log"
     add rsp, 40
+    ret
+
+logged_set:
+    sub rsp, 40
+    lea rcx, [pat_set]
+    call wipe
+    lea rcx, [log_set]
+    call file_delete
+    lea rcx, [run_set1]
+    call run
+    cmp eax, 2
+    check e, "every kind of number and text gets through, exit 2"
+    lea rcx, [set_1]
+    lea rdx, [s_step1]
+    lea r8, [m_set1]
+    call then
+    lea rcx, [run_set2]
+    call run
+    cmp eax, 2
+    check e, "and on a resume"
+    lea rcx, [set_2]
+    lea rdx, [s_step2]
+    lea r8, [m_set2]
+    call then
+    add rsp, 40
+    ret
+
+; rcx = a block of text, rdx = what comes after it, r8 = the check's name. both in
+; log_set, in that order
+then:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rbx, rcx
+    mov rsi, rdx
+    mov rdi, r8
+    lea rcx, [log_set]
+    call file_read_all
+    mov rcx, rax
+    mov r8, rbx
+    call has
+    test eax, eax
+    jz .t
+    add rcx, r10
+    sub rdx, r10
+    mov r8, rsi
+    call has
+.t:
+    mov ecx, eax
+    mov rdx, rdi
+    call t_ok
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+notnumbers:
+    push rbx
+    push rsi
+    sub rsp, 40
+    lea rcx, [tiny_cfg]
+    call file_read_all
+    mov rbx, rax
+    mov rsi, rdx
+    lea rcx, [badnum]
+    call file_create
+    mov [fh], rax
+    mov rcx, rax
+    mov rdx, rbx
+    mov r8, rsi
+    call file_write
+    mov rcx, [fh]
+    lea rdx, [badn_add]
+    mov r8d, BADNLEN
+    call file_write
+    mov rcx, [fh]
+    call file_close
+    lea rbx, [notnums]
+.r:
+    cmp qword [rbx], 0
+    je .done
+    lea rcx, [pat_bad]          ; whatever a failing build left behind
+    call wipe
+    lea rcx, [dir_bad]
+    call RemoveDirectoryA
+    lea rcx, [log_bad]
+    call file_delete
+    mov rcx, [rbx]
+    call run
+    xor esi, esi
+    cmp eax, 1
+    jne .t
+    lea rcx, [log_bad]
+    call file_exists
+    test eax, eax
+    jnz .t
+    lea rcx, [dir_bad]
+    call file_exists
+    test eax, eax
+    jnz .t
+    mov esi, 1
+.t:
+    mov ecx, esi
+    lea rdx, [m_nan]
+    call t_ok
+    test esi, esi
+    jnz .next
+    say "        "
+    mov rcx, [rbx]
+    call print_z
+    say 13, 10
+.next:
+    add rbx, 8
+    jmp .r
+.done:
+    add rsp, 40
+    pop rsi
+    pop rbx
     ret
 
 ; big final norm weights: the loss is about 9e8, and every gradient still fits an f32

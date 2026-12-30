@@ -331,6 +331,113 @@ cfg_unknown:
 .done:
     ret
 
+; ecx = n. rax = the nth key from the file and the command line, in the order
+; they were read, or 0 past the end. rdx = its value
+global cfg_line
+cfg_line:
+    xor eax, eax
+    cmp rcx, [ncfg]
+    jae .done
+    shl rcx, 4
+    lea r8, [cfg]
+    mov rax, [r8+rcx]
+    mov rdx, [r8+rcx+8]
+.done:
+    ret
+
+; rcx = the keys whose values are text, a list like cfg_unknown's. rax = the first
+; other key whose value isn't a number, or 0. rdx = that value. cfg_int and
+; cfg_float read as far as they can, so lr=abc would be 0 and warmup=10x 10
+global cfg_notnum
+cfg_notnum:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov rsi, rcx
+    xor ebx, ebx
+.key:
+    mov ecx, ebx
+    call cfg_line
+    test rax, rax
+    jz .done
+    inc ebx
+    mov r10, rsi                ; is it a text one?
+.try:
+    cmp byte [r10], 0
+    je .num
+    xor ecx, ecx
+.cmp:
+    mov r8b, [r10+rcx]
+    cmp r8b, [rax+rcx]
+    jne .skip
+    inc rcx
+    test r8b, r8b
+    jnz .cmp
+    jmp .key
+.skip:
+    cmp byte [r10], 0
+    lea r10, [r10+1]
+    jne .skip
+    jmp .try
+.num:
+    mov rdi, rax
+    mov rcx, rdx
+    call is_num
+    test eax, eax
+    mov rax, rdi                ; mov leaves the flags
+    jz .done                    ; rdx is still the value, is_num saw to that
+    jmp .key
+.done:
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = text. eax = 1 if parse_float takes all of it and it has its digits:
+; [+-] digits [. digits] [e [+-] digits], one side of the point may be empty.
+; rdx = the text again
+is_num:
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    call parse_float
+    cmp byte [rax], 0
+    jne .no
+    mov rcx, rbx                ; a digit first, after any sign and point
+    cmp byte [rcx], '-'
+    je .sign
+    cmp byte [rcx], '+'
+    jne .point
+.sign:
+    inc rcx
+.point:
+    cmp byte [rcx], '.'
+    jne .first
+    inc rcx
+.first:
+    movzx edx, byte [rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .no
+    movzx edx, byte [rax-1]     ; and no 'e' or sign left hanging
+    cmp edx, '.'
+    je .yes
+    sub edx, '0'
+    cmp edx, 9
+    ja .no
+.yes:
+    mov eax, 1
+    jmp .out
+.no:
+    xor eax, eax
+.out:
+    mov rdx, rbx
+    add rsp, 32
+    pop rbx
+    ret
+
 ; rcx = what's wrong, rdx = the word it's about. prints both and exits with 1
 global cfg_refuse
 cfg_refuse:
