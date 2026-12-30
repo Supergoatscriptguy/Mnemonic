@@ -501,8 +501,8 @@ m_ubg    db "untied: background saves write the foreground writer's bytes", 0
 m_uread  db "eval=1 reads it", 0
 m_ugen   db "gen= samples from it", 0
 m_uq     db "quantize refuses it", 0
-m_ug     db "gguf refuses it", 0
-m_unof   db "and neither wrote a file", 0
+m_ug     db "gguf exports it", 0
+m_unof   db "and quantize wrote no file", 0
 c_e3     dd 1.0e3
 c_r1e    dd 2.0e-4
 c_r1u    dd 4.0e-5
@@ -2265,7 +2265,7 @@ untied:
     lea rcx, [u_gguf]
     call file_delete
     exits_with u_q, 1, m_uq
-    exits_with u_g, 1, m_ug
+    exits_with u_g, 0, m_ug
     lea rcx, [pat_un]
     call wipe
     lea rcx, [u_n]
@@ -2273,14 +2273,11 @@ untied:
     cmp eax, 2
     check e, "5 steps untied without the norm"
     exits_with u_q2, 1, m_uq
-    exits_with u_g2, 1, m_ug
+    exits_with u_g2, 0, m_ug
     lea rcx, [u_mnm]
     call file_exists
-    mov ebx, eax
-    lea rcx, [u_gguf]
-    call file_exists
-    or eax, ebx
-    check z, "and neither wrote a file"
+    test eax, eax
+    check z, "and quantize wrote no file"
     ; refusals, each from no checkpoint of restest_j's
     lea rbx, [urefuse]
 .f:

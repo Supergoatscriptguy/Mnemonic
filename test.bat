@@ -70,8 +70,15 @@ echo == stop and resume training
 bin\resume.exe || set BAD=1
 echo == gguf export
 rem a file left from last time mustn't pass for this one
-del scratch\restest\tiny.gguf 2>nul
+del scratch\restest\*.gguf scratch\restest\untied.ckpt scratch\restest\normonly.ckpt 2>nul
 bin\gguf.exe checkpoints\restest_a\step_00000040.ckpt scratch\restest\tiny.gguf q8_0 >nul || set BAD=1
+rem the same checkpoint again as it is, and made over into untied=1 embed_norm=1
+bin\ggufkeys.exe make || set BAD=1
+bin\gguf.exe checkpoints\restest_a\step_00000040.ckpt scratch\restest\tied32.gguf f32 >nul || set BAD=1
+bin\gguf.exe scratch\restest\untied.ckpt scratch\restest\untied32.gguf f32 >nul || set BAD=1
+bin\gguf.exe scratch\restest\untied.ckpt scratch\restest\untied4.gguf q4_0 >nul || set BAD=1
+rem embed_norm without untied isn't a thing, it has to be refused
+bin\gguf.exe scratch\restest\normonly.ckpt scratch\restest\normonly.gguf >nul && set BAD=1
 bin\ggufkeys.exe || set BAD=1
 echo == cpu inference
 bin\infer.exe || set BAD=1

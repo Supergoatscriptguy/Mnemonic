@@ -1,8 +1,9 @@
 ; gguf checkpoint.ckpt out.gguf [q8_0|q4_0|f16|f32] [tok=...] [forcetok=1] [rope_base=10000] [name=Mnemonic] [fit=0]
 ; a training checkpoint -> a gguf file, for llama.cpp and ollama. mnemonic is already laid
 ; out like llama (rope on (2i, 2i+1) pairs, kv head = q head / group size, gate first in
-; w13), so it goes in as arch "llama" with qkv and w13 cut into their parts. there's no
-; output.weight: the embeddings are tied and llama.cpp falls back to token_embd.
+; w13), so it goes in as arch "llama" with qkv and w13 cut into their parts. tied embeddings
+; mean no output.weight, llama.cpp falls back to token_embd. an untied=1 checkpoint gets
+; one, and embed_norm=1 is baked into its token_embd (see normrows)
 ; the vocab is gpt2-style byte-level bpe, pre-tokenizer "llama-bpe". a v2 tokenizer
 ; splits exactly like that. v1 doesn't (digits 1-2 at a time, simpler unicode), so its
 ; models see numbers with 3+ digits and some symbols a bit differently than in training
@@ -104,6 +105,7 @@ n_fnorm  db "ffn_norm.weight", 0
 n_gate   db "ffn_gate.weight", 0
 n_up     db "ffn_up.weight", 0
 n_down   db "ffn_down.weight", 0
+n_out    db "output.weight", 0
 specials db "<|bos|>", 0, "<|user|>", 0, "<|assistant|>", 0, "<|system|>", 0, "<|end|>", 0
 s_resv   db "<|reserved_", 0
 s_resv2  db "|>", 0
@@ -118,7 +120,7 @@ align 8
 c_rope   dq 10000.0
 c_mb     dq 9.5367431640625e-07
 
-e_tables db "that checkpoint has untied=1 or embed_norm=1, which gguf can't read yet", 0
+e_tables db "that checkpoint has embed_norm=1 without untied=1, the trainer never writes that", 0
 
 section .bss
 alignb 8
@@ -199,12 +201,14 @@ start:
     mov rcx, CK_MAGIC_V
     cmp [rax+CK_MAGIC], rcx
     jne .badck
-    mov rcx, [rax+CK_UNTIED]
-    or rcx, [rax+CK_ENORM]
-    jz .oldtab
+    ; with a tied table the normalised rows would be the output layer too
+    cmp qword [rax+CK_ENORM], 0
+    je .flags
+    cmp qword [rax+CK_UNTIED], 0
+    jne .flags
     lea rcx, [e_tables]
     call fatal
-.oldtab:
+.flags:
 %macro dim 2
     mov rcx, [rax+%2]
     mov [%1], rcx
@@ -836,21 +840,28 @@ tensors:
     push rdi
     push r12
     push r13
-    sub rsp, 64                 ; [rsp+48] = the matrix type
+    sub rsp, 64                 ; [rsp+48] = the matrix type, [rsp+56] = the tables'
     mov rax, [mode]
     lea rcx, [m_type]
     mov eax, [rcx+rax*4]
     mov [rsp+48], eax
-    ; token_embd doubles as the output layer, so a q4 file keeps it at q8_0
+    ; token_embd doubles as the output layer, so a q4 file keeps it at q8_0 (and
+    ; output.weight the same way when there is one)
     mov ecx, eax
     cmp ecx, TY_Q4_0
     jne .e
     mov ecx, TY_Q8_0
 .e:
     mov [rsp+32], ecx
-    lea rcx, [n_embd]
+    mov [rsp+56], ecx
     mov rdx, [ck]
-    add rdx, CK_SIZE
+    cmp qword [rdx+CK_ENORM], 0
+    lea rdx, [rdx+CK_SIZE]
+    je .embd
+    call normrows
+    mov rdx, rax
+.embd:
+    lea rcx, [n_embd]
     mov r8, [D]
     mov r9, [V]
     call addt
@@ -860,6 +871,11 @@ tensors:
     mov rax, [V]
     imul rax, [D]
     lea rsi, [rsi+rax*4]        ; layer 0's matrices
+    mov rcx, [ck]
+    cmp qword [rcx+CK_UNTIED], 0
+    je .first
+    lea rsi, [rsi+rax*4]        ; U sits in between
+.first:
     mov r12, [QKV]
     imul r12, [D]
     mov rax, [D]
@@ -928,12 +944,73 @@ tensors:
     xor r9d, r9d
     mov dword [rsp+32], TY_F32
     call addt
+    mov rdx, [ck]
+    cmp qword [rdx+CK_UNTIED], 0
+    je .done
+    mov rax, [V]
+    imul rax, [D]
+    lea rdx, [rdx+rax*4+CK_SIZE]
+    lea rcx, [n_out]
+    mov r8, [D]
+    mov r9, [V]
+    mov eax, [rsp+56]
+    mov [rsp+32], eax
+    call addt
+.done:
     add rsp, 64
     pop r13
     pop r12
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; embed_norm=1: the model looks up E_i * r_i, r_i = 1/sqrt(mean(E_i^2) + 1e-5) (embed_norm
+; in model\ops.ptx). llama.cpp only looks up, so the table goes out with that done already.
+; in f64, so every value comes out as the nearest f32. rax = the new table
+normrows:
+    push rsi
+    push rdi
+    sub rsp, 40
+    mov rcx, [V]
+    imul rcx, [D]
+    shl rcx, 2
+    call mem_alloc
+    mov rdi, rax
+    mov rsi, [ck]
+    add rsi, CK_SIZE
+    mov rdx, [V]
+    mov r8, [D]
+    vcvtsi2sd xmm2, xmm2, r8
+    vcvtss2sd xmm3, xmm3, [c_eps]
+    xor r9d, r9d                ; value index over the whole table
+.row:
+    lea r10, [r9+r8]
+    vxorpd xmm0, xmm0, xmm0
+    mov rcx, r9
+.sq:
+    vcvtss2sd xmm1, xmm1, [rsi+rcx*4]
+    vfmadd231sd xmm0, xmm1, xmm1
+    inc rcx
+    cmp rcx, r10
+    jb .sq
+    vdivsd xmm0, xmm0, xmm2
+    vaddsd xmm0, xmm0, xmm3
+    vsqrtsd xmm0, xmm0, xmm0
+.sc:
+    vcvtss2sd xmm1, xmm1, [rsi+r9*4]
+    vdivsd xmm1, xmm1, xmm0
+    vcvtsd2ss xmm1, xmm1, xmm1
+    vmovss [rdi+r9*4], xmm1
+    inc r9
+    cmp r9, r10
+    jb .sc
+    dec rdx
+    jnz .row
+    mov rax, rdi
+    add rsp, 40
+    pop rdi
+    pop rsi
     ret
 
 ; tensor infos: name, dims (fastest first), type, offset into the data
