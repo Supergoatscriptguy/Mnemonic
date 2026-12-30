@@ -39,6 +39,7 @@ section .rdata
 usage   db "usage: mixtok <out prefix> <tokens> <weight> <pattern> [...]", 13, 10, 0
 e_src   db "no files match ", 0
 e_tok   db "not a .tok file: ", 0
+e_short db "shorter than its header says: ", 0
 e_full  db "more documents than the hash set holds", 0
 e_write db "couldn't write", 0
 e_there db "there's already output under that prefix, delete it or pick another", 0
@@ -173,9 +174,15 @@ next_file:
     call file_map
     test rax, rax
     jz .bad
+    cmp rdx, TF_SIZE
+    jb .bad
     mov rcx, TF_MAGIC_V
     cmp [rax+TF_MAGIC], rcx
     jne .bad
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rax+TF_NTOK], rdx
+    ja .short                   ; or next_doc runs off the mapping
     mov [rsi+SR_BASE], rax
     ; the output takes its header from the first file opened
     cmp qword [hdr+TF_MAGIC], 0
@@ -205,6 +212,11 @@ next_file:
     ret
 .bad:
     lea rcx, [e_tok]
+    call print_z
+    mov rcx, rbx
+    call fatal
+.short:
+    lea rcx, [e_short]
     call print_z
     mov rcx, rbx
     call fatal

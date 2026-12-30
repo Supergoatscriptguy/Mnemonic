@@ -27,6 +27,7 @@ d_pat   db "datasets\fineweb\shard_*.tok", 0
 e_open  db "can't read the val file", 0
 e_docs  db "too many val documents", 0
 e_train db "not a .tok file in the training set", 0
+e_short db "shorter than its header says: ", 0
 e_write db "couldn't write the clean val file", 0
 c_100   dq 100.0
 
@@ -127,9 +128,15 @@ load_val:
     test rax, rax
     jz .bad
     mov [vbase], rax
+    cmp rdx, TF_SIZE
+    jb .bad
     mov rcx, TF_MAGIC_V
     cmp [rax+TF_MAGIC], rcx
     jne .bad
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rax+TF_NTOK], rdx
+    ja .short                   ; or the walk below runs off the mapping
     mov rcx, [rax+TF_NTOK]
     mov [vn], rcx
     ; docs: each BOS starts one
@@ -209,6 +216,11 @@ load_val:
 .many:
     lea rcx, [e_docs]
     call fatal
+.short:
+    lea rcx, [e_short]
+    call print_z
+    mov rcx, [p_val]
+    call fatal
 
 ; the training files, without the val file
 find_train:
@@ -277,9 +289,15 @@ scan_files:
     test rax, rax
     jz .bad
     mov r14, rax
+    cmp rdx, TF_SIZE
+    jb .bad
     mov rcx, TF_MAGIC_V
     cmp [rax+TF_MAGIC], rcx
     jne .bad
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rax+TF_NTOK], rdx
+    ja .short
     lea rbx, [rax+TF_SIZE]      ; tokens
     mov r15, [rax+TF_NTOK]
     lea r15, [rbx+r15*2]        ; end
@@ -355,6 +373,12 @@ scan_files:
     ret
 .bad:
     lea rcx, [e_train]
+    call fatal
+.short:
+    lea rcx, [e_short]
+    call print_z
+    mov rax, [names]
+    mov rcx, [rax+r12*8]
     call fatal
 
 ; ecx = doc. eax = 1 if its hash was found

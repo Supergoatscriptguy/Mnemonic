@@ -23,6 +23,7 @@ d_full   db "datasets\fineweb\long4096.tok", 0
 d_trunc  db "datasets\fineweb\long2048.tok", 0
 e_open   db "can't read the val file", 0
 e_none   db "no documents that long", 0
+e_short  db "shorter than its header says: ", 0
 e_write  db "couldn't write", 0
 e_lens   db "long and short have to be multiples of 256, long the bigger", 0
 
@@ -96,9 +97,15 @@ start:
     call file_map
     test rax, rax
     jz .bad
+    cmp rdx, TF_SIZE
+    jb .bad
     mov rcx, TF_MAGIC_V
     cmp [rax+TF_MAGIC], rcx
     jne .bad
+    sub rdx, TF_SIZE
+    shr rdx, 1
+    cmp [rax+TF_NTOK], rdx
+    ja .short                   ; or collect runs off the mapping
     mov rcx, [rax+TF_NTOK]
     mov [vn], rcx
     ; keep the header, the flags say chat so only MASKBIT tokens count
@@ -166,6 +173,11 @@ start:
     call fatal
 .lens:
     lea rcx, [e_lens]
+    call fatal
+.short:
+    lea rcx, [e_short]
+    call print_z
+    mov rcx, [p_val]
     call fatal
 
 ; the first `want` docs of at least ltok tokens (bos included) into both buffers

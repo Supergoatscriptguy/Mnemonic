@@ -492,9 +492,7 @@ status:
     say " files   "
     mov rdx, [got]
     lea rcx, [rsp+32]
-    call fmt_count
-    mov byte [rax], 'B'
-    inc rax
+    call fmt_size
     lea rcx, [rsp+32]
     mov rdx, rax
     sub rdx, rcx
@@ -513,6 +511,19 @@ status:
 .ret:
     add rsp, 48
     pop rbx
+    ret
+
+; rcx = buffer, rdx = byte count, written like 94.5MB. rax = end
+fmt_size:
+    sub rsp, 40
+    call fmt_count
+    cmp byte [rax-1], 'B'       ; fmt_count's B is billions, for bytes that's G
+    jne .b
+    mov byte [rax-1], 'G'
+.b:
+    mov byte [rax], 'B'
+    inc rax
+    add rsp, 40
     ret
 
 ; rcx = what happened, rdx = path, r8 = bytes or -1. one line, above the status
