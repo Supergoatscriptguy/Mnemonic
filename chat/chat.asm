@@ -1,21 +1,25 @@
-; chat: talk to the model, on the cpu.
+; chat: talk to the model, on the cpu, or on the graphics card with gpu=1.
 ;   bin\chat                         models\mnemonic-755m-q8.mnm
 ;   bin\chat model=models\mnemonic-300m-q8.mnm temp=0.8 top_p=0.9     (the 300M)
 ;   bin\chat max=700 rep=1.05        longest reply, repetition penalty (1 = off)
 ;   bin\chat eval=datasets\chat\val2048.tok rows=4     loss and speed on a .tok file
+;   bin\chat gpu=1                   on the graphics card. [gprec=bf16|f32] [gfast=0]
+;       (naive kernels) [gpu_mem=] (the most MB it takes there, it can't see what other
+;       programs hold)
 ; the conversation lives in the kv cache, so a turn only runs its new tokens. when
 ; it's full the oldest exchanges go, and the ones that stay are run again.
 ; /reset starts over, /quit (or ctrl+z) leaves, ctrl+c stops a reply (before its first
 ; word it takes your message back). a reply that stopped early ends in " ...". a paste
 ; of several lines is one message, and a /reset or /quit in it is just text
-; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
+; uses: chat\quant chat\kernels chat\engine chat\geng gpu\cuda gpu\kernels tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
 %include "tokenizer/tok.inc"
 %include "chat/model.inc"
+%include "chat/geng.inc"
 
-extern ExitProcess, GetActiveProcessorCount, con_cut
+extern ExitProcess, GetActiveProcessorCount, con_cut, gpu_name
 
 MAXLINE equ 16384
 RESERVE equ 512                 ; room kept for a reply. 95% of the training ones are shorter
@@ -47,6 +51,12 @@ c_rep    dq 1.05                ; long chats loop a lot without it
 c_mb     dq 9.5367431640625e-07
 c_m      dq 1e-6
 c_one    dq 1.0
+
+section .data
+align 8
+stepfn   dq eng_step            ; the engine. with gpu=1 it's the card's
+feedfn   dq eng_feed
+evalfn   dq eng_eval
 
 section .bss
 alignb 8
@@ -115,6 +125,16 @@ start:
     call mem_alloc
     mov [hist], rax
     call kern_pick
+    call gc_pick
+    test eax, eax
+    jz .cpu
+    lea rax, [gc_step]
+    mov [stepfn], rax
+    lea rax, [gc_feed]
+    mov [feedfn], rax
+    lea rax, [gc_eval]
+    mov [evalfn], rax
+.cpu:
     lea rcx, [k_temp]
     movsd xmm1, [c_temp]
     call cfg_float
@@ -178,6 +198,8 @@ banner:
     mov edx, 0
     call print_fixed
     say " MB), "
+    cmp dword [gc_on], 0
+    jne .card
     call kern_name
     mov rcx, rax
     call print_z
@@ -185,6 +207,12 @@ banner:
     mov rcx, [nthreads]
     call print_dec
     say " threads", 13, 10
+    add rsp, 40
+    ret
+.card:
+    lea rcx, [gpu_name]
+    call print_z
+    say 13, 10
     add rsp, 40
     ret
 
@@ -326,7 +354,7 @@ converse:
     lea rcx, [toks]
     mov rdx, r12
     mov r8d, 1                  ; logits only for the last one
-    call eng_feed
+    call [feedfn]
     test eax, eax
     jnz .gen
     ; stopped
@@ -432,7 +460,7 @@ step:
     mov [r8+rax*2], cx
     inc rax
     mov [nhist], rax
-    jmp eng_step
+    jmp [stepfn]
 
 ; runs whatever in hist the cache doesn't have yet (after a trim, all of it).
 ; eax = 1 if ctrl+c got in the way, then the rest waits for the next message
@@ -446,7 +474,7 @@ catchup:
     mov eax, 1
     jbe .done
     xor r8d, r8d
-    call eng_feed
+    call [feedfn]
 .done:
     xor eax, 1
     add rsp, 40
@@ -645,7 +673,7 @@ evaluate:
     lea rcx, [rsi+rcx*2]        ; row start: T + 1 tokens from here
     lea rdx, [rsp+32]
     mov r8, r15
-    call eng_eval
+    call [evalfn]
     add r13, rax
     add r14, [eng+EN_T]
     inc rbx

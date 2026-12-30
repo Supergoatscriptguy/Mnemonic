@@ -28,7 +28,7 @@ bits 64
 %include "chat/model.inc"
 %include "chat/live.inc"
 
-extern GetActiveProcessorCount
+extern GetActiveProcessorCount, SetLastError
 
 MAXTURN equ 4096
 PENWIN  equ 64                  ; same window as chat
@@ -47,6 +47,8 @@ k_topp   db "top_p", 0
 k_seed   db "seed", 0
 k_thr    db "threads", 0
 k_lock   db "lockstep", 0
+k_gpu    db "gpu", 0
+e_gpu    db "gpu=1 works in bin\chat and in bin\pick gen with model=, not here", 0
 d_tok    db "datasets\tokenizer.bin", 0
 e_n      db "n= is 1 to 9, max= at least 1", 0
 e_tok    db "can't load the tokenizer", 0
@@ -136,10 +138,29 @@ srcpath  resb 1024
 
 section .text
 
+; pick chat, pickgui and pick gen via= have nothing for the card, and going on without a
+; word would look like they had
+global no_gpu
+no_gpu:
+    sub rsp, 40
+    lea rcx, [k_gpu]
+    xor edx, edx
+    call cfg_int
+    test rax, rax
+    jz .no
+    xor ecx, ecx                ; fatal prints it, and here it'd be some old one
+    call SetLastError
+    lea rcx, [e_gpu]
+    call fatal
+.no:
+    add rsp, 40
+    ret
+
 ; n= and max=, before anything slow
 global live_args
 live_args:
     sub rsp, 40
+    call no_gpu
     lea rcx, [k_n]
     mov edx, 3
     call cfg_int

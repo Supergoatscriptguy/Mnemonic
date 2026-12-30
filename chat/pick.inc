@@ -12,7 +12,8 @@ CH_BYTES   equ 56
 CH_MODEL   equ 64               ; model file size, same idea. with via= it's ctx=
 CH_HASH    equ 72               ; and a hash of all of it. with via= of the name
 CH_ID      equ 80               ; made up when the set is, the .picks has to match
-CH_LOCK    equ 88               ; 1 = made with lockstep=1
+CH_LOCK    equ 88               ; 0 = a question's replies one after another (cpu only), 1 = side
+                                ; by side, 2 = side by side on the card in bf16 with gfast=0
 CH_SIZE    equ 96
 ; a record: this, then nmsg messages and ncand replies, each u32 kind, u32 len,
 ; bytes. kind is the role for a message, 1 for a reply that got cut off

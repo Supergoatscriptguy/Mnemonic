@@ -4,7 +4,7 @@ rem builds every test program and every tool, then runs the self-checking tests
 pushd "%~dp0"
 set BAD=0
 
-for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model rows muon infer ggufkeys) do (
+for %%t in (hello cpuinfo fmt sys conread rng threads progress ctrltest data tok gpu mx grad model rows muon infer geng gengreal ggufkeys) do (
     call .\build.bat test\%%t >nul || (echo build failed: %%t& set BAD=1)
 )
 rem the tools too, so nothing rots unnoticed
@@ -75,6 +75,8 @@ bin\gguf.exe checkpoints\restest_a\step_00000040.ckpt scratch\restest\tiny.gguf 
 bin\ggufkeys.exe || set BAD=1
 echo == cpu inference
 bin\infer.exe || set BAD=1
+echo == the gpu chat engine
+bin\geng.exe || set BAD=1
 echo == the webassembly engine vs bin\chat
 node site\test.mjs threads=12 || set BAD=1
 echo == the same with int4 weights

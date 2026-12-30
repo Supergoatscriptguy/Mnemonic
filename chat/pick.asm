@@ -6,6 +6,11 @@
 ;       side by side, a lot faster, one after another only if there's no memory for that.
 ;       the same seed gives other replies each way, only the first one stays. a set that's
 ;       carried on keeps the way it was made)
+;       [gpu=1] (on the graphics card, batch= replies at a time, a lot faster again. the same
+;       replies as side by side on the cpu, but for where bf16 rounds another way. it can't
+;       do lockstep=0, or carry on a set made that way)
+;       [batch=64] [gpu_mem=] (the most MB it takes on the card. the default is for an empty
+;       one) [gprec=f32] [gfast=0] [feed=256] (prompt tokens it reads alongside, per token written)
 ;   bin\pick gen via=mnemonic:755m prompts=x.docs out=set.cand     the same, but a model
 ;       server writes the replies, many at a time
 ;       [ctx=] (the model's context, it asks the server if you don't say, up to 8192)
@@ -52,7 +57,7 @@
 ; chat adds to out= as it goes, in chatdocs' format. /reset, /quit as in bin\chat.
 ; when the context fills, out= starts a new conversation with what's still in it
 ; a reply that got cut off is never exported, it'd teach the model to stop halfway
-; uses: chat\live chat\judge chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\json data\ollama
+; uses: chat\live chat\judge chat\ggen chat\gbatch chat\geng gpu\cuda gpu\kernels chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\json data\ollama
 ; libs: winhttp.lib
 default rel
 bits 64
@@ -61,11 +66,13 @@ bits 64
 %include "chat/model.inc"
 %include "chat/live.inc"
 %include "chat/pick.inc"
+%include "chat/geng.inc"
 %include "data/docs.inc"
 
 extern ExitProcess, GetConsoleScreenBufferInfo
 extern GetSystemTimeAsFileTime, MoveFileExA, CreateFileA, SetFilePointerEx, GetLastError, Sleep
-extern judge, via_args, via_up, via_run, by_hand, numarg, seedarg
+extern SetLastError
+extern judge, via_args, via_up, via_run, by_hand, numarg, seedarg, gen_card, gen_salt, no_gpu
 
 MAXTURN equ 4096
 BIGMSG  equ 1 << 19             ; a longer message can't fit any context
@@ -102,9 +109,11 @@ e_tok    db "can't load the tokenizer", 0
 e_n      db "n= is 1 to 9, max= and count= at least 1", 0
 e_cand   db "not a candidates file", 0
 e_read   db "can't read the candidates file", 0
-e_diff   db "out= was made with other settings (n, max, temp, top_p, seed, lockstep or ctx), use another name", 0
+e_diff   db "out= was made with other settings (n, max, temp, top_p, seed, lockstep, gfast or ctx), use another name", 0
 e_mem    db "not enough memory for all the replies at once, leave lockstep= out", 0
-e_other  db "out= was made with another model or prompts file, use another name", 0
+e_other  db "out= was made with another model or prompts file (or on the cpu and this is gpu=1, or the other way round, or in another gprec), use another name", 0
+e_lock0  db "lockstep=0 doesn't go with gpu=1, the card writes a question's replies side by side", 0
+e_oldlock db "out= has its replies written one after another, gpu=1 can't carry that on (leave gpu=1 out, or use another name)", 0
 e_docs   db "prompts= has to be a chat .docs file", 0
 e_write  db "can't write the file", 0
 e_picks  db "the .picks file next to it is from another set, move it out of the way", 0
@@ -224,6 +233,7 @@ start:
     call ExitProcess
 .usage:
     say "usage: pick gen model=x.mnm prompts=x.docs out=set.cand [n=3] [count=500] [max=300]", 13, 10
+    say "       pick gen model=x.mnm prompts=x.docs out=set.cand gpu=1 [batch=64]", 13, 10
     say "       pick gen via=mnemonic:755m prompts=x.docs out=set.cand     through ollama", 13, 10
     say "       pick set.cand", 13, 10
     say "       pick judge set.cand judge=gemma4:12b [parallel=4]", 13, 10
@@ -463,8 +473,15 @@ generate:
     mov [msize], rdx
     call hash
     mov [mhash], rax
+    call gc_opts
+    test eax, eax
+    jz .settings
+    mov rax, [mhash]
+    call gen_salt
+    mov [mhash], rax
     jmp .settings
 .remote:
+    call no_gpu
     call load_tok
     mov rcx, [via]
     mov rdx, rcx
@@ -535,6 +552,31 @@ generate:
     dec rax
     cmp rax, 9
     jae .badn
+    cmp dword [gc_on], 0
+    je .oncpu
+    ; the card only writes a question's replies side by side. a set with 0 in CH_LOCK is
+    ; from the cpu, one after another
+    lea rcx, [k_lock]
+    mov edx, 1
+    call cfg_int
+    test rax, rax
+    jz .nolock0
+    test r13d, r13d
+    jz .cardlock
+    cmp qword [hdr+CH_LOCK], 0
+    je .oldlock
+.cardlock:
+    mov dword [lockstep], 1
+    ; in bf16 the naive kernels round another way, so a set remembers that it had them
+    mov eax, [gc_f32]
+    or eax, [gc_fast]
+    jnz .cardkeep
+    mov dword [lockstep], 2
+.cardkeep:
+    mov eax, [lockstep]
+    mov [lockwant], eax
+    jmp .single
+.oncpu:
     lea rcx, [k_lock]
     xor edx, edx
     call cfg_str
@@ -632,6 +674,14 @@ generate:
     jmp .ready
 .badn:
     lea rcx, [e_n]
+    call die
+.nolock0:
+    xor ecx, ecx                ; die prints it, and here it'd be some old one
+    call SetLastError
+    lea rcx, [e_lock0]
+    call die
+.oldlock:
+    lea rcx, [e_oldlock]
     call die
 .diff:
     lea rcx, [e_diff]
@@ -731,9 +781,15 @@ generate:
     say " questions", 13, 10
 .from:
     call ctrlc_init
+    cmp dword [gc_on], 0
+    je .cpu
+    call gen_card
+    jmp .ended
+.cpu:
     cmp qword [via], 0
     je .q
     call via_run
+.ended:
     cmp eax, 1
     jb .finished
     je .stopped
