@@ -20,7 +20,7 @@
 ; other replies than with lockstep=0, except the first one. it's on unless that's given, and
 ; if there's no memory for it the replies just come one after another (lockstep=1 asked for
 ; by name is an error then)
-; uses: chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok
+; uses: chat\quant chat\kernels chat\engine chat\tokpick tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
@@ -28,7 +28,7 @@ bits 64
 %include "chat/model.inc"
 %include "chat/live.inc"
 
-extern GetActiveProcessorCount, SetLastError
+extern GetActiveProcessorCount, SetLastError, tok_model
 
 MAXTURN equ 4096
 PENWIN  equ 64                  ; same window as chat
@@ -39,7 +39,6 @@ X_CUT   equ 2
 LOGLINE equ 60                  ; bytes of a reply that go in the log
 
 section .rdata
-k_tok    db "tok", 0
 k_n      db "n", 0
 k_max    db "max", 0
 k_temp   db "temp", 0
@@ -49,7 +48,6 @@ k_thr    db "threads", 0
 k_lock   db "lockstep", 0
 k_gpu    db "gpu", 0
 e_gpu    db "gpu=1 works in bin\chat and in bin\pick gen with model=, not here", 0
-d_tok    db "datasets\tokenizer.bin", 0
 e_n      db "n= is 1 to 9, max= at least 1", 0
 e_tok    db "can't load the tokenizer", 0
 e_hash   db "the model was made with a different tokenizer", 0
@@ -693,7 +691,7 @@ live_close:
     pop rbx
     ret
 
-; rcx = model path. threads, tokenizer, model
+; rcx = model path. threads, model, the tokenizer it was made with
 global load_model
 load_model:
     push rbx
@@ -714,9 +712,10 @@ load_model:
     call cfg_int
     mov ecx, eax
     call pool_init
-    lea rcx, [k_tok]
-    lea rdx, [d_tok]
-    call cfg_str
+    mov rcx, rbx
+    call eng_load
+    mov rcx, [eng+EN_TOKHASH]
+    call tok_model
     mov rcx, rax
     call tok_load
     test eax, eax
@@ -726,8 +725,6 @@ load_model:
 .tok:
     call tok_cache_new
     mov [tctx], rax
-    mov rcx, rbx
-    call eng_load
     mov rax, [eng+EN_TOKHASH]
     test rax, rax
     jz .hashok

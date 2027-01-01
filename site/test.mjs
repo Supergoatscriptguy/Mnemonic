@@ -1,7 +1,9 @@
 // checks the webassembly engine against the x86 one (bin\chat).
 //   node site\test.mjs [model=models\mnemonic-q8.mnm] [rows=1] [threads=all] [docs=2000] [tol=5e-4]
 //     [val=datasets\chat\val2048.tok] [q="Hi! Who are you?"] [max=60] [long="What is a black hole?"]
-//     [old=another-engine.wasm]
+//     [old=another-engine.wasm] [tok=datasets\tokenizer.bin] [text=datasets\fineweb\shard_01822.docs]
+// tok is the model's tokenizer. text is what the wasm tokenizer is checked on: a .docs file
+// with the .tok bin\tokenize made from it with that tokenizer next to it
 // tol is how far the two losses may be apart. int4 needs more: the engines' int4 math
 // lands ~8e-4 apart on the 126M, against ~1e-5 for int8.
 // long is a question whose reply the repetition penalty changes. with int8 and int4 weights
@@ -46,7 +48,8 @@ const put = bytes => { const p = e.alloc(bytes.length); new Uint8Array(mem.buffe
 }
 
 // tokenizer: the validation docs must encode to exactly what bin\tokenize wrote
-const tokfile = readFileSync(path('datasets/tokenizer.bin'))
+const tokname = arg('tok', 'datasets\\tokenizer.bin')
+const tokfile = readFileSync(path(tokname.replace(/\\/g, '/')))
 check(e.tok_load(put(tokfile), tokfile.length) === 1, 'tokenizer loads')
 const io = e.alloc(16 << 20)           // text in (up to 8 MB), tokens out after it
 const encode = s => {
@@ -57,8 +60,10 @@ const encode = s => {
 }
 const bytes = t => new Uint8Array(mem.buffer, e.tok_bytes(t), e.tok_len(t))
 {
-  const docs = readFileSync(path('datasets/fineweb/shard_01822.docs'))
-  const toks = readFileSync(path('datasets/fineweb/shard_01822.tok'))
+  const text_ = arg('text', 'datasets\\fineweb\\shard_01822.docs').replace(/\\/g, '/')
+  const docs = readFileSync(path(text_))
+  const toks = readFileSync(path(text_.replace(/\.docs$/, '.tok')))
+  check(toks.readBigUInt64LE(32) === tokfile.readBigUInt64LE(24), `${text_} was tokenized with ${tokname}`)
   const dv = new DataView(docs.buffer, docs.byteOffset)
   const tv = new Uint16Array(toks.buffer, toks.byteOffset + 64, (toks.length - 64) >> 1)
   const ndocs = Number(dv.getBigUint64(8, true)), offs = Number(dv.getBigUint64(32, true)), text = Number(dv.getBigUint64(56, true))
@@ -114,7 +119,7 @@ for (let i = 0; i < want - 1; i++) workers.push(new Worker(new URL(import.meta.u
 const ready = new Int32Array(mem.buffer, 320, 1)
 while (Atomics.load(ready, 0) < want - 1) await new Promise(r => setTimeout(r, 5))
 const threads = e.set_threads(want)
-const native = [`model=${model}`, ...(arg('threads') ? [`threads=${want}`] : [])]   // for bin\chat
+const native = [`model=${model}`, `tok=${tokname}`, ...(arg('threads') ? [`threads=${want}`] : [])]   // for bin\chat
 
 // loss on the first rows of the chat val file, next to bin\chat's on the same rows.
 // the file packed for this model's context: bin\chat refuses any other
@@ -124,6 +129,7 @@ const native = [`model=${model}`, ...(arg('threads') ? [`threads=${want}`] : [])
   const vname = arg('val', `datasets\\chat\\${T === 1024 ? 'val.tok' : `val${T}.tok`}`)
   const vf = readFileSync(path(vname.replace(/\\/g, '/')))
   const tv = new Uint16Array(vf.buffer, vf.byteOffset + 64, (vf.length - 64) >> 1)
+  const chat = vf.readBigUInt64LE(40) & 1n    // a plain file: every token is a target
   let sum = 0, cnt = 0
   const t0 = performance.now()
   for (let r = 0; r < rows; r++) {
@@ -131,7 +137,7 @@ const native = [`model=${model}`, ...(arg('threads') ? [`threads=${want}`] : [])
     for (let t = 0; t < T; t++) {
       e.eng_step(tv[r * T + t] & 0x7fff, 1)
       const tgt = tv[r * T + t + 1]
-      if (tgt & 0x8000) { sum += e.eng_nll(tgt & 0x7fff); cnt++ }
+      if (!chat || tgt & 0x8000) { sum += e.eng_nll(tgt & 0x7fff); cnt++ }
     }
   }
   const secs = (performance.now() - t0) / 1000
@@ -217,7 +223,7 @@ if (arg('old')) {
   const mem2 = new WebAssembly.Memory({ initial: 64, maximum: 65536, shared: true })
   const o = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(arg('old'))), { env: { mem: mem2 } }).exports
   const load = name => { const f = readFileSync(path(name)), p = o.alloc(f.length); new Uint8Array(mem2.buffer, p, f.length).set(f); return [p, f.length] }
-  o.tok_load(...load('datasets/tokenizer.bin'))
+  o.tok_load(...load(tokname.replace(/\\/g, '/')))
   o.eng_load(...load(model))
   const theirs = new Float32Array(mem2.buffer, o.eng_get(24), o.eng_get(6))
   let picks = 0, off = 0
@@ -238,6 +244,47 @@ if (arg('old')) {
   const gone = Object.keys(o).filter(k => !(k in e)), fresh = Object.keys(e).filter(k => !(k in o))
   check(!off && !gone.length, `${picks} picks at temp 0 and 0.7: same logits and tokens as ${arg('old')}` + (off ? `, but not ${off}` : '') +
     (gone.length ? `, exports gone: ${gone}` : '') + `, new exports: ${fresh.join(', ') || 'none'}`)
+}
+
+// two tables (header 96 = where U starts): the same model with its output table's rows
+// moved up by one has to give the same logits moved up by one, to the bit. a lookup from
+// U or a logit from E would both show. (last: it loads over the model)
+{
+  const V = e.eng_get(6), D = e.eng_get(1), qt = e.eng_get(11)
+  const a64 = n => Math.ceil(n / 64) * 64
+  const rowb = [4 * D, D, D / 2][qt], sclb = [0, 4, D / 8][qt], size = a64(V * rowb) + a64(V * sclb)
+  const file = readFileSync(path(model)), u = Number(file.readBigUInt64LE(96))
+  const out = u || 4096, rest = out + size             // the table the logits come from, what's after it
+  const two = Buffer.concat([file.subarray(0, u || rest), file.subarray(out, rest), file.subarray(rest)])
+  two.writeBigUInt64LE(BigInt(u || rest), 96)
+  two.write('MNMODEL2', 0)
+  const at = u || rest
+  for (const [o, w, n] of [[0, rowb, V * rowb], [a64(V * rowb), sclb, V * sclb]]) {
+    const t = file.subarray(out + o, out + o + n)
+    two.set(t.subarray(w), at + o)
+    two.set(t.subarray(0, w), at + o + n - w)
+  }
+  const prompt = [32752, 32753, ...encode('Why is the sky blue?'), 32756, 32754]
+  const run = () => {
+    e.eng_reset()
+    return prompt.map(t => { e.eng_step(t, 1); return new Uint32Array(mem.buffer, e.eng_get(24), V).slice() })
+  }
+  const was = run()
+  // one copy in wasm memory, its header rewritten in place: nothing is ever freed
+  // there, and a big model wouldn't fit in 4 GB four times
+  const p = put(two)
+  const load = (magic, at) => {
+    const head = new DataView(mem.buffer, p, 4096)
+    new Uint8Array(mem.buffer, p, 8).set(Buffer.from(magic))
+    head.setBigUint64(96, BigInt(at), true)
+    return e.eng_load(p, two.length)
+  }
+  check(load('MNMODEL2', (u || rest) + 64) === 0, "a second table that isn't right behind the first is refused")
+  check(load('MNMODEL1', u || rest) === 0, 'a second table under the one-table magic is refused')
+  check(load('MNMODEL2', 0) === 0, 'the two-table magic without a second table is refused')
+  const r = load('MNMODEL2', u || rest)
+  const off = r === 1 ? run().reduce((n, l, p) => n + l.reduce((n, x, i) => n + (x !== was[p][(i + 1) % V]), 0), 0) : -1
+  check(off === 0, `two tables, ${['f32', 'int8', 'int4'][qt]}: looked up in the first, logits from the second, ${prompt.length} positions on ${threads} threads` + (off ? `, ${off} logits differ` : ''))
 }
 
 console.log(bad ? '  SOME CHECKS FAILED' : '  all passed')

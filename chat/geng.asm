@@ -83,8 +83,9 @@ gc_npg   resq 1                 ; pages in all
 
 ; device buffers. gc_open puts their sizes in bsz, same order
 bufs:
-gc_w     resq 1                 ; E and the layers' matrices, bf16 (or f32), in file order
-gc_e     resq 1                 ; E in f32 for the input rows. in f32 mode it's gc_w's
+gc_w     resq 1                 ; the head's table (E, or U when untied) and the layers'
+                                ; matrices, bf16 (or f32)
+gc_e     resq 1                 ; E in f32 for the input rows. tied in f32 mode it's gc_w's
 d_nrm    resq 1                 ; norm weights
 d_kv     resq 1                 ; the cache: [L][pages][...], see geng.ptx
 d_x      resq 1                 ; residual stream, f32 [R][D]
@@ -120,6 +121,7 @@ slots    resq 1
 maxr     resq 1                 ; most rows in a run
 headr    resq 1                 ; most rows of logits
 tp       resq 1                 ; T / 64, pages a full conversation has
+untied   resq 1                 ; 1 = E only embeds, the logits come from U
 pgb      resq 1                 ; bytes of one, in one layer
 esz      resq 1                 ; bytes of an activation, 2 or 4
 bf       resq 1                 ; 1 = bf16
@@ -379,6 +381,11 @@ gc_open:
     cmp r13d, 2
     sete al
     mov [bf], rax
+    xor eax, eax
+    mov rcx, [eng+EN_U+MX_Q]
+    cmp rcx, [eng+EN_E+MX_Q]
+    setne al
+    mov [untied], rax
     mov rax, [eng+EN_T]
     add rax, 63
     shr rax, 6
@@ -434,12 +441,14 @@ gc_open:
     imul rcx, [eng+EN_V]
     lea rcx, [rax+rcx]
     want gc_w, rcx
-    xor ecx, ecx
-    cmp dword [gc_f32], 0
-    jne .e
     mov rcx, [eng+EN_V]
     imul rcx, rbx
     shl rcx, 2
+    cmp dword [gc_f32], 0
+    je .e
+    cmp qword [untied], 0
+    jne .e
+    xor ecx, ecx                ; gc_w has it as it is
 .e:
     want gc_e, rcx
     mov rcx, [eng+EN_L]
@@ -553,8 +562,8 @@ gc_open:
     inc ebx
     cmp ebx, NBUF
     jb .al
-    cmp dword [gc_f32], 0
-    je .kv0
+    cmp qword [bsz+gc_e-bufs], 0
+    jne .kv0
     mov rax, [gc_w]             ; E is E
     mov [gc_e], rax
 .kv0:
@@ -636,14 +645,14 @@ gc_open:
     mov ecx, STAGE
     call gpu_host
     mov [stage], rax
-    cmp dword [gc_f32], 0
-    jne .w
+    cmp qword [bsz+gc_e-bufs], 0
+    je .w
     lea rsi, [eng+EN_E]
     mov rcx, [gc_e]
     mov edx, 4
     call upmx
 .w:
-    lea rsi, [eng+EN_E]
+    lea rsi, [eng+EN_U]
     mov rcx, [gc_w]
     mov rdx, r13
     call upmx

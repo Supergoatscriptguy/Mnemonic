@@ -4,6 +4,8 @@
 ;  - exp8 against the x87's exp
 ;  - tokens in passes and replies in lanes against one token at a time: the same bits
 ;  - the embedding lookup of int8 and int4 tables against the format in model.inc
+;  - a model with an output table of its own (untied, the embedding normalized): the
+;    same bits every way again, the logits from that table, and the gpu's forward
 ;  - the whole forward pass on the cpu (f32 weights, one token at a time through
 ;    the kv cache) against the gpu's forward pass, on a small random model: the
 ;    naive f32 kernels, and the fast bf16 ones the trainer uses
@@ -71,12 +73,20 @@ m_b8     db "q8: passes and lanes = one token at a time, on every path", 0
 m_b4     db "q4: passes and lanes = one token at a time, on every path", 0
 align 8
 m_b      dq m_bf, m_b8, m_b4
+m_uf     db "untied f32: passes and lanes = one token at a time", 0
+m_u8     db "untied q8: the same on every path", 0
+m_u4     db "untied q4: the same on every path", 0
+m_u      dq m_uf, m_u8, m_u4
+m_tab    db "untied: the logits are the second table's, to the bit", 0
 bhead    dq MF_MAGIC_V, 2, 256, 4, 2, 64, 384, BV, BCTX
          dq 10000.0
-bshape   dd BV, 256, 512, 256, 256, 256, 768, 256, 256, 384     ; E, then the layers, rows x cols
-         dd 512, 256, 256, 256, 768, 256, 256, 384, 0
+%define BLAYERS 512, 256, 256, 256, 768, 256, 256, 384
+bshape   dd BV, 256, BLAYERS, BLAYERS, 0         ; E, then the layers, rows x cols
+bshapeu  dd BV, 256, BV, 256, BLAYERS, BLAYERS, 0   ; and U
 bsizes   dd 2, 3, 5, 8, 31, 32, 0
 m_fwd    db "cpu forward (f32, kv cache) = gpu forward, max |diff| / max |logit|", 0
+m_fwdu   db "untied with embed_norm: cpu = gpu forward, max |diff| / max |logit|", 0
+tinyupath db "scratch\tinyu.mnm", 0
 
 section .data
 bpath    db "scratch\tinyb0.mnm", 0
@@ -109,6 +119,8 @@ blog     resq 1                 ; logits one token at a time, [BCTX][BV]
 llog     resq 1                 ; and the lanes', [3][LSTEPS][BV]
 kvold    resq 1
 bsum     resq 1
+untied   resq 1                 ; the model the tests make has a U
+ulog     resd BV
 bsums    resq 2                 ; the loss over all targets, over the marked ones
 bcnts    resq 2
 bmx      resb MX_SIZE
@@ -157,6 +169,8 @@ start:
     call gpu_init
     call t_forward
     call t_fast
+    mov qword [untied], 1
+    call t_forward
     jmp t_done
 
 ; ---- matrix x vector
@@ -646,6 +660,7 @@ t_batch:
     inc ebx
     cmp ebx, BCTX + 1
     jb .tk
+.tied:
     xor r12d, r12d              ; QT_*
 .type:
     mov ecx, r12d
@@ -658,6 +673,13 @@ t_batch:
     mov ecx, r13d
     call kern_set
     call plain
+    cmp qword [untied], 0
+    je .sizes
+    test r13d, r13d
+    jnz .sizes
+    mov ecx, r12d
+    call utable
+.sizes:
     lea r14, [bsizes]
 .size:
     mov eax, [r14]
@@ -720,16 +742,58 @@ t_batch:
     cmp qword [diffs], 0
     sete cl
     lea rdx, [m_b]
+    lea rax, [m_u]
+    cmp qword [untied], 0
+    cmovne rdx, rax
     mov rdx, [rdx+r12*8]
     call t_ok
     inc r12d
     cmp r12d, 3
     jb .type
+    xor qword [untied], 1
+    jnz .tied
     call kern_pick
     add rsp, 40
     pop r14
     pop r13
     pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; ecx = QT_*. the last token's logits (plain has just run) against its normed x times
+; the matrix that's second in the file
+utable:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov ebx, ecx
+    mov ecx, BV
+    mov edx, 256
+    mov r8d, ebx
+    call mf_size
+    mov rsi, [eng+EN_BASE]
+    lea rsi, [rsi+rax+MF_SIZE]
+    lea rdi, [bmx]
+    mov ecx, BV
+    mov edx, 256
+    mov r8d, ebx
+    call eng_mx
+    lea rcx, [bmx]
+    mov rdx, [eng+EN_XN]
+    lea r8, [ulog]
+    call mv_run
+    mov rsi, [eng+EN_LOGITS]
+    lea rdi, [ulog]
+    mov ecx, BV * 4
+    repe cmpsb
+    sete cl
+    movzx ecx, cl
+    lea rdx, [m_tab]
+    call t_ok
+    add rsp, 32
     pop rdi
     pop rsi
     pop rbx
@@ -747,6 +811,9 @@ bmodel:
     sub rsp, 32
     mov r12d, ecx
     add cl, '0'
+    mov rax, [untied]
+    lea eax, [rax+rax*2]
+    add cl, al
     mov [bpath+13], cl          ; (the last model's file is still mapped)
     mov ecx, 1 << 23
     call mem_alloc
@@ -756,8 +823,20 @@ bmodel:
     mov ecx, MF_QT
     rep movsb
     mov [r15+MF_QT], r12
-    lea rsi, [r15+MF_SIZE]
     lea r14, [bshape]
+    cmp qword [untied], 0
+    je .shapes
+    mov ecx, BV
+    mov edx, 256
+    mov r8d, r12d
+    call mf_size
+    add rax, MF_SIZE
+    mov [r15+MF_U], rax
+    mov rax, MF_MAGIC2_V
+    mov [r15+MF_MAGIC], rax
+    lea r14, [bshapeu]
+.shapes:
+    lea rsi, [r15+MF_SIZE]
 .mat:
     mov ecx, [r14]
     test ecx, ecx
@@ -1476,6 +1555,9 @@ t_forward:
     mov qword [mdl+MD_T], TT
     mov qword [mdl+MD_B], 1
     mov qword [mdl+MD_NAIVE], 1
+    mov rax, [untied]
+    mov [mdl+MD_UNTIED], rax
+    mov [mdl+MD_ENORM], rax
     mov rax, __?float64?__(10000.0)
     mov [mdl+MD_ROPE], rax
     mov dword [mdl_fast], 0
@@ -1517,9 +1599,32 @@ t_forward:
     mov r8, [mdl+MD_NP]
     shl r8, 2
     call gpu_down
-    lea rcx, [tinypath]
+    lea rsi, [tinypath]
+    cmp qword [untied], 0
+    je .save
+    ; the gpu normalizes in the forward pass, the file has it done
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    lea rax, [rax*4+MF_SIZE]
+    mov [rbx+MF_U], rax
+    mov rax, MF_MAGIC2_V
+    mov [rbx+MF_MAGIC], rax
+    xor r12d, r12d
+.row:
+    mov rax, r12
+    imul rax, [mdl+MD_D]
+    lea rcx, [rbx+rax*4+MF_SIZE]
+    mov r8, rcx
+    mov rdx, [mdl+MD_D]
+    call enorm_row
+    inc r12
+    cmp r12, [mdl+MD_V]
+    jb .row
+    lea rsi, [tinyupath]
+.save:
+    mov rcx, rsi
     call save_tiny
-    lea rcx, [tinypath]
+    mov rcx, rsi
     call eng_load
 
     ; random tokens, the gpu's logits for all of them in one go
@@ -1606,6 +1711,9 @@ t_forward:
     seta cl
     movzx ecx, cl
     lea rdx, [m_fwd]
+    lea rax, [m_fwdu]
+    cmp qword [untied], 0
+    cmovne rdx, rax
     movsd xmm2, [rsp+32]
     call t_okf
     add rsp, 56

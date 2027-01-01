@@ -966,12 +966,13 @@ tensors:
     ret
 
 ; embed_norm=1: the model looks up E_i * r_i, r_i = 1/sqrt(mean(E_i^2) + 1e-5) (embed_norm
-; in model\ops.ptx). llama.cpp only looks up, so the table goes out with that done already.
-; in f64, so every value comes out as the nearest f32. rax = the new table
+; in model\ops.ptx). llama.cpp only looks up, so the table goes out with that done already,
+; by enorm_row: the trainer's bits, same as in a .mnm. rax = the new table
 normrows:
+    push rbx
     push rsi
     push rdi
-    sub rsp, 40
+    sub rsp, 32
     mov rcx, [V]
     imul rcx, [D]
     shl rcx, 2
@@ -979,38 +980,22 @@ normrows:
     mov rdi, rax
     mov rsi, [ck]
     add rsi, CK_SIZE
-    mov rdx, [V]
-    mov r8, [D]
-    vcvtsi2sd xmm2, xmm2, r8
-    vcvtss2sd xmm3, xmm3, [c_eps]
-    xor r9d, r9d                ; value index over the whole table
+    xor ebx, ebx
 .row:
-    lea r10, [r9+r8]
-    vxorpd xmm0, xmm0, xmm0
-    mov rcx, r9
-.sq:
-    vcvtss2sd xmm1, xmm1, [rsi+rcx*4]
-    vfmadd231sd xmm0, xmm1, xmm1
-    inc rcx
-    cmp rcx, r10
-    jb .sq
-    vdivsd xmm0, xmm0, xmm2
-    vaddsd xmm0, xmm0, xmm3
-    vsqrtsd xmm0, xmm0, xmm0
-.sc:
-    vcvtss2sd xmm1, xmm1, [rsi+r9*4]
-    vdivsd xmm1, xmm1, xmm0
-    vcvtsd2ss xmm1, xmm1, xmm1
-    vmovss [rdi+r9*4], xmm1
-    inc r9
-    cmp r9, r10
-    jb .sc
-    dec rdx
-    jnz .row
+    mov rax, rbx
+    imul rax, [D]
+    lea rcx, [rsi+rax*4]
+    lea r8, [rdi+rax*4]
+    mov rdx, [D]
+    call enorm_row
+    inc rbx
+    cmp rbx, [V]
+    jb .row
     mov rax, rdi
-    add rsp, 40
+    add rsp, 32
     pop rdi
     pop rsi
+    pop rbx
     ret
 
 ; tensor infos: name, dims (fastest first), type, offset into the data

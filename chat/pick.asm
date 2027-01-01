@@ -57,7 +57,7 @@
 ; chat adds to out= as it goes, in chatdocs' format. /reset, /quit as in bin\chat.
 ; when the context fills, out= starts a new conversation with what's still in it
 ; a reply that got cut off is never exported, it'd teach the model to stop halfway
-; uses: chat\live chat\judge chat\ggen chat\gbatch chat\geng gpu\cuda gpu\kernels chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\json data\ollama
+; uses: chat\live chat\judge chat\ggen chat\gbatch chat\geng gpu\cuda gpu\kernels chat\quant chat\kernels chat\engine chat\tokpick tokenizer\tok tokenizer\pretok data\json data\ollama
 ; libs: winhttp.lib
 default rel
 bits 64

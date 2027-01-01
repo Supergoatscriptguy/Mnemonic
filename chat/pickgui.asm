@@ -18,7 +18,7 @@
 ; the model runs on a thread of its own. it has the session (live.asm) while state is
 ; S_LOAD, S_GEN or S_SAVE, the window only touches it in the other ones, and in S_GEN when
 ; it's the helper that's writing. that has its own threads, see help.asm
-; uses: chat\live chat\help chat\quest chat\paint chat\quant chat\kernels chat\engine tokenizer\tok tokenizer\pretok data\ollama data\json
+; uses: chat\live chat\help chat\quest chat\paint chat\quant chat\kernels chat\engine chat\tokpick tokenizer\tok tokenizer\pretok data\ollama data\json
 ; libs: user32.lib gdi32.lib dwmapi.lib winhttp.lib
 ; subsystem: windows
 default rel
@@ -532,7 +532,11 @@ check_model:
     mov rdx, MF_MAGIC_V
     lea rcx, [e_notmod]
     cmp [rsp+32], rdx
+    je .ok
+    mov rdx, MF_MAGIC2_V        ; eng_load checks the rest
+    cmp [rsp+32], rdx
     jne .bad
+.ok:
     add rsp, 48
     pop rbx
     ret

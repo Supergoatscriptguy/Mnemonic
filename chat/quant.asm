@@ -8,12 +8,15 @@ bits 64
 %include "chat/model.inc"
 
 section .rdata
+c_enorm  dd 1.0e-5
+c_onef   dd 1.0
 align 32
 absmask  times 8 dd 0x7fffffff
 perm     dd 0, 4, 1, 5, 2, 6, 3, 7  ; undoes the lane order of the two packs
 c127     dd 127.0
 c7       dd 7.0
 c1       dd 1.0
+align 8
 align 16
 signbit  times 4 dd 0x80000000
 m8x4     times 4 dd -8.0
@@ -53,6 +56,60 @@ mf_size:
 .round:
     add rax, 63
     and rax, -64
+    ret
+
+; rcx = f32 row, rdx = cols, r8 = f32 out (can be rcx). embed_norm=1's forward done once
+; and for all: x / sqrt(mean(x^2) + 1e-5). it has to be the embed_norm kernel's arithmetic
+; (model\ops.ptx) to the bit, so a lookup gives what the trainer saw: f32, a running sum per
+; lane of a warp, the 32 of them folded in halves. doing it "better" in f64 changes logits
+global enorm_row
+enorm_row:
+    sub rsp, 136
+    xor eax, eax
+.z:
+    mov qword [rsp+rax*8], 0
+    inc eax
+    cmp eax, 16
+    jb .z
+    xor eax, eax
+.s:
+    mov r9d, eax
+    and r9d, 31
+    vmovss xmm0, [rsp+r9*4]
+    vmovss xmm1, [rcx+rax*4]
+    vfmadd231ss xmm0, xmm1, xmm1
+    vmovss [rsp+r9*4], xmm0
+    inc rax
+    cmp rax, rdx
+    jb .s
+    mov r9d, 16
+.half:
+    xor eax, eax
+.a:
+    lea r10d, [rax+r9]
+    vmovss xmm0, [rsp+rax*4]
+    vaddss xmm0, xmm0, [rsp+r10*4]
+    vmovss [rsp+rax*4], xmm0
+    inc eax
+    cmp eax, r9d
+    jb .a
+    shr r9d, 1
+    jnz .half
+    vcvtsi2ss xmm1, xmm1, rdx
+    vmovss xmm0, [rsp]
+    vdivss xmm0, xmm0, xmm1
+    vaddss xmm0, xmm0, [c_enorm]
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss xmm1, [c_onef]
+    vdivss xmm1, xmm1, xmm0
+    xor eax, eax
+.l:
+    vmulss xmm0, xmm1, [rcx+rax*4]
+    vmovss [r8+rax*4], xmm0
+    inc rax
+    cmp rax, rdx
+    jb .l
+    add rsp, 136
     ret
 
 ; rcx = f32 row, rdx = cols, r8 = int8 out, r9 = where its scale goes

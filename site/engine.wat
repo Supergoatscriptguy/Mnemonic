@@ -62,6 +62,7 @@
   (global $MVX i32 (i32.const 692))
   (global $MVY i32 (i32.const 696))
   (global $ASTR i32 (i32.const 700))    ;; attention score row stride, floats
+  (global $U i32 (i32.const 704))       ;; what the logits come from: its own table, or E again
 
   ;; the tokenizer
   (global $NMERGES i32 (i32.const 768))
@@ -72,6 +73,9 @@
   (global $TBLOB i32 (i32.const 788))
   (global $WORK i32 (i32.const 792))
   (global $THASH i32 (i32.const 800))   ;; i64
+  (global $LLAMA i32 (i32.const 808))   ;; 1 = a v2 tokenizer, split llama-bpe's way
+  (global $WORDS i32 (i32.const 812))   ;; v2: token bytes -> id, 0 = empty slot
+  (global $UNI i32 (i32.const 816))     ;; v2: the class of every code point from U+0080
 
   (global $TOPV i32 (i32.const 1024))   ;; the sampler's 64 best
   (global $TOPI i32 (i32.const 1280))
@@ -79,6 +83,268 @@
   ;; a matrix: 0 weights, 4 scales, 8 rows, 12 cols, 16 quant type (0 f32, 1 int8, 2 int4)
 
   (data $names "<|bos|>\00<|user|>\00<|assistant|>\00<|system|>\00<|end|>\00<|reserved|>\00")
+
+  ;; tokenizer\unicode.inc's 1554 dwords: first code point << 3 | class, up to the next one
+  (data $uni
+    "\04\04\00\00\2a\04\00\00\34\04\00\00\02\05\00\00\0c\05\00\00\50\05\00\00"
+    "\5c\05\00\00\91\05\00\00\a4\05\00\00\a8\05\00\00\b4\05\00\00\c9\05\00\00"
+    "\d0\05\00\00\dc\05\00\00\e1\05\00\00\fc\05\00\00\00\06\00\00\bc\06\00\00"
+    "\c0\06\00\00\bc\07\00\00\c0\07\00\00\14\16\00\00\30\16\00\00\94\16\00\00"
+    "\00\17\00\00\2c\17\00\00\60\17\00\00\6c\17\00\00\70\17\00\00\7c\17\00\00"
+    "\80\1b\00\00\ac\1b\00\00\b0\1b\00\00\c4\1b\00\00\d0\1b\00\00\f4\1b\00\00"
+    "\f8\1b\00\00\04\1c\00\00\30\1c\00\00\3c\1c\00\00\40\1c\00\00\5c\1c\00\00"
+    "\60\1c\00\00\6c\1c\00\00\70\1c\00\00\14\1d\00\00\18\1d\00\00\b4\1f\00\00"
+    "\b8\1f\00\00\14\24\00\00\50\24\00\00\84\29\00\00\88\29\00\00\bc\2a\00\00"
+    "\c8\2a\00\00\d4\2a\00\00\00\2b\00\00\4c\2c\00\00\80\2e\00\00\5c\2f\00\00"
+    "\78\2f\00\00\9c\2f\00\00\00\31\00\00\5c\32\00\00\01\33\00\00\54\33\00\00"
+    "\70\33\00\00\84\33\00\00\88\33\00\00\a4\36\00\00\a8\36\00\00\b4\36\00\00"
+    "\28\37\00\00\3c\37\00\00\70\37\00\00\81\37\00\00\d0\37\00\00\ec\37\00\00"
+    "\f8\37\00\00\04\38\00\00\80\38\00\00\8c\38\00\00\90\38\00\00\84\39\00\00"
+    "\68\3a\00\00\34\3d\00\00\88\3d\00\00\94\3d\00\00\01\3e\00\00\50\3e\00\00"
+    "\5c\3f\00\00\a0\3f\00\00\b4\3f\00\00\d0\3f\00\00\dc\3f\00\00\00\40\00\00"
+    "\b4\40\00\00\d0\40\00\00\dc\40\00\00\20\41\00\00\2c\41\00\00\40\41\00\00"
+    "\4c\41\00\00\00\42\00\00\cc\42\00\00\00\43\00\00\5c\43\00\00\80\43\00\00"
+    "\44\44\00\00\48\44\00\00\7c\44\00\00\00\45\00\00\54\46\00\00\20\48\00\00"
+    "\d4\49\00\00\e8\49\00\00\f4\49\00\00\80\4a\00\00\8c\4a\00\00\c0\4a\00\00"
+    "\14\4b\00\00\31\4b\00\00\84\4b\00\00\88\4b\00\00\0c\4c\00\00\28\4c\00\00"
+    "\6c\4c\00\00\78\4c\00\00\8c\4c\00\00\98\4c\00\00\4c\4d\00\00\50\4d\00\00"
+    "\8c\4d\00\00\90\4d\00\00\9c\4d\00\00\b0\4d\00\00\d4\4d\00\00\e8\4d\00\00"
+    "\f4\4d\00\00\70\4e\00\00\7c\4e\00\00\e0\4e\00\00\f4\4e\00\00\f8\4e\00\00"
+    "\14\4f\00\00\31\4f\00\00\80\4f\00\00\94\4f\00\00\a1\4f\00\00\d4\4f\00\00"
+    "\e0\4f\00\00\ec\4f\00\00\28\50\00\00\5c\50\00\00\78\50\00\00\8c\50\00\00"
+    "\98\50\00\00\4c\51\00\00\50\51\00\00\8c\51\00\00\90\51\00\00\a4\51\00\00"
+    "\a8\51\00\00\bc\51\00\00\c0\51\00\00\d4\51\00\00\c8\52\00\00\ec\52\00\00"
+    "\f0\52\00\00\fc\52\00\00\31\53\00\00\84\53\00\00\90\53\00\00\ac\53\00\00"
+    "\28\54\00\00\74\54\00\00\78\54\00\00\94\54\00\00\98\54\00\00\4c\55\00\00"
+    "\50\55\00\00\8c\55\00\00\90\55\00\00\a4\55\00\00\a8\55\00\00\d4\55\00\00"
+    "\e8\55\00\00\f4\55\00\00\80\56\00\00\8c\56\00\00\00\57\00\00\14\57\00\00"
+    "\31\57\00\00\84\57\00\00\c8\57\00\00\d4\57\00\00\28\58\00\00\6c\58\00\00"
+    "\78\58\00\00\8c\58\00\00\98\58\00\00\4c\59\00\00\50\59\00\00\8c\59\00\00"
+    "\90\59\00\00\a4\59\00\00\a8\59\00\00\d4\59\00\00\e8\59\00\00\f4\59\00\00"
+    "\e0\5a\00\00\f4\5a\00\00\f8\5a\00\00\14\5b\00\00\31\5b\00\00\84\5b\00\00"
+    "\88\5b\00\00\91\5b\00\00\c4\5b\00\00\18\5c\00\00\24\5c\00\00\28\5c\00\00"
+    "\5c\5c\00\00\70\5c\00\00\8c\5c\00\00\90\5c\00\00\b4\5c\00\00\c8\5c\00\00"
+    "\dc\5c\00\00\e0\5c\00\00\ec\5c\00\00\f0\5c\00\00\04\5d\00\00\18\5d\00\00"
+    "\2c\5d\00\00\40\5d\00\00\5c\5d\00\00\70\5d\00\00\d4\5d\00\00\80\5e\00\00"
+    "\8c\5e\00\00\31\5f\00\00\9c\5f\00\00\28\60\00\00\6c\60\00\00\70\60\00\00"
+    "\8c\60\00\00\90\60\00\00\4c\61\00\00\50\61\00\00\d4\61\00\00\e8\61\00\00"
+    "\f4\61\00\00\c0\62\00\00\dc\62\00\00\e8\62\00\00\f4\62\00\00\00\63\00\00"
+    "\14\63\00\00\31\63\00\00\84\63\00\00\c1\63\00\00\fc\63\00\00\00\64\00\00"
+    "\0c\64\00\00\28\64\00\00\6c\64\00\00\70\64\00\00\8c\64\00\00\90\64\00\00"
+    "\4c\65\00\00\50\65\00\00\a4\65\00\00\a8\65\00\00\d4\65\00\00\e8\65\00\00"
+    "\f4\65\00\00\e8\66\00\00\fc\66\00\00\00\67\00\00\14\67\00\00\31\67\00\00"
+    "\84\67\00\00\88\67\00\00\9c\67\00\00\20\68\00\00\6c\68\00\00\70\68\00\00"
+    "\8c\68\00\00\90\68\00\00\dc\69\00\00\e8\69\00\00\f4\69\00\00\70\6a\00\00"
+    "\7c\6a\00\00\a0\6a\00\00\bc\6a\00\00\c1\6a\00\00\f8\6a\00\00\14\6b\00\00"
+    "\31\6b\00\00\cc\6b\00\00\d0\6b\00\00\04\6c\00\00\28\6c\00\00\bc\6c\00\00"
+    "\d0\6c\00\00\94\6d\00\00\98\6d\00\00\e4\6d\00\00\e8\6d\00\00\f4\6d\00\00"
+    "\00\6e\00\00\3c\6e\00\00\31\6f\00\00\84\6f\00\00\08\70\00\00\8c\71\00\00"
+    "\90\71\00\00\a4\71\00\00\00\72\00\00\3c\72\00\00\81\72\00\00\d4\72\00\00"
+    "\08\74\00\00\1c\74\00\00\20\74\00\00\2c\74\00\00\30\74\00\00\5c\74\00\00"
+    "\60\74\00\00\24\75\00\00\28\75\00\00\34\75\00\00\38\75\00\00\8c\75\00\00"
+    "\90\75\00\00\a4\75\00\00\e8\75\00\00\f4\75\00\00\00\76\00\00\2c\76\00\00"
+    "\30\76\00\00\3c\76\00\00\81\76\00\00\d4\76\00\00\e0\76\00\00\04\77\00\00"
+    "\00\78\00\00\0c\78\00\00\01\79\00\00\a4\79\00\00\00\7a\00\00\44\7a\00\00"
+    "\48\7a\00\00\6c\7b\00\00\40\7c\00\00\6c\7c\00\00\00\80\00\00\5c\81\00\00"
+    "\f8\81\00\00\01\82\00\00\54\82\00\00\80\82\00\00\b4\82\00\00\d0\82\00\00"
+    "\f4\82\00\00\08\83\00\00\14\83\00\00\28\83\00\00\3c\83\00\00\70\83\00\00"
+    "\8c\83\00\00\a8\83\00\00\14\84\00\00\70\84\00\00\7c\84\00\00\81\84\00\00"
+    "\d4\84\00\00\00\85\00\00\34\86\00\00\38\86\00\00\44\86\00\00\68\86\00\00"
+    "\74\86\00\00\80\86\00\00\dc\87\00\00\e0\87\00\00\4c\92\00\00\50\92\00\00"
+    "\74\92\00\00\80\92\00\00\bc\92\00\00\c0\92\00\00\cc\92\00\00\d0\92\00\00"
+    "\f4\92\00\00\00\93\00\00\4c\94\00\00\50\94\00\00\74\94\00\00\80\94\00\00"
+    "\8c\95\00\00\90\95\00\00\b4\95\00\00\c0\95\00\00\fc\95\00\00\00\96\00\00"
+    "\0c\96\00\00\10\96\00\00\34\96\00\00\40\96\00\00\bc\96\00\00\c0\96\00\00"
+    "\8c\98\00\00\90\98\00\00\b4\98\00\00\c0\98\00\00\dc\9a\00\00\49\9b\00\00"
+    "\ec\9b\00\00\00\9c\00\00\84\9c\00\00\00\9d\00\00\b4\9f\00\00\c0\9f\00\00"
+    "\f4\9f\00\00\08\a0\00\00\6c\b3\00\00\78\b3\00\00\02\b4\00\00\08\b4\00\00"
+    "\dc\b4\00\00\00\b5\00\00\5c\b7\00\00\71\b7\00\00\88\b7\00\00\cc\b7\00\00"
+    "\00\b8\00\00\94\b8\00\00\f8\b8\00\00\94\b9\00\00\00\ba\00\00\94\ba\00\00"
+    "\00\bb\00\00\6c\bb\00\00\70\bb\00\00\8c\bb\00\00\00\bc\00\00\a4\bd\00\00"
+    "\b8\be\00\00\c4\be\00\00\e0\be\00\00\ec\be\00\00\01\bf\00\00\54\bf\00\00"
+    "\81\bf\00\00\d4\bf\00\00\81\c0\00\00\d4\c0\00\00\00\c1\00\00\cc\c3\00\00"
+    "\00\c4\00\00\2c\c4\00\00\38\c4\00\00\4c\c5\00\00\50\c5\00\00\5c\c5\00\00"
+    "\80\c5\00\00\b4\c7\00\00\00\c8\00\00\fc\c8\00\00\31\ca\00\00\80\ca\00\00"
+    "\74\cb\00\00\80\cb\00\00\ac\cb\00\00\00\cc\00\00\64\cd\00\00\80\cd\00\00"
+    "\54\ce\00\00\81\ce\00\00\dc\ce\00\00\00\d0\00\00\bc\d0\00\00\00\d1\00\00"
+    "\ac\d2\00\00\01\d4\00\00\54\d4\00\00\81\d4\00\00\d4\d4\00\00\38\d5\00\00"
+    "\44\d5\00\00\28\d8\00\00\a4\d9\00\00\28\da\00\00\6c\da\00\00\81\da\00\00"
+    "\d4\da\00\00\18\dc\00\00\0c\dd\00\00\70\dd\00\00\81\dd\00\00\d0\dd\00\00"
+    "\34\df\00\00\00\e0\00\00\24\e1\00\00\01\e2\00\00\54\e2\00\00\68\e2\00\00"
+    "\81\e2\00\00\d0\e2\00\00\f4\e3\00\00\00\e4\00\00\4c\e4\00\00\80\e4\00\00"
+    "\dc\e5\00\00\e8\e5\00\00\04\e6\00\00\48\e7\00\00\6c\e7\00\00\70\e7\00\00"
+    "\a4\e7\00\00\a8\e7\00\00\bc\e7\00\00\d0\e7\00\00\dc\e7\00\00\00\e8\00\00"
+    "\04\ee\00\00\00\f0\00\00\b4\f8\00\00\c0\f8\00\00\f4\f8\00\00\00\f9\00\00"
+    "\34\fa\00\00\40\fa\00\00\74\fa\00\00\80\fa\00\00\c4\fa\00\00\c8\fa\00\00"
+    "\d4\fa\00\00\d8\fa\00\00\e4\fa\00\00\e8\fa\00\00\f4\fa\00\00\f8\fa\00\00"
+    "\f4\fb\00\00\00\fc\00\00\ac\fd\00\00\b0\fd\00\00\ec\fd\00\00\f0\fd\00\00"
+    "\fc\fd\00\00\10\fe\00\00\2c\fe\00\00\30\fe\00\00\6c\fe\00\00\80\fe\00\00"
+    "\a4\fe\00\00\b0\fe\00\00\e4\fe\00\00\00\ff\00\00\6c\ff\00\00\90\ff\00\00"
+    "\ac\ff\00\00\b0\ff\00\00\ec\ff\00\00\02\00\01\00\5c\00\01\00\42\01\01\00"
+    "\54\01\01\00\7a\01\01\00\84\01\01\00\fa\02\01\00\04\03\01\00\81\03\01\00"
+    "\88\03\01\00\94\03\01\00\a1\03\01\00\d4\03\01\00\f8\03\01\00\01\04\01\00"
+    "\54\04\01\00\80\04\01\00\ec\04\01\00\10\08\01\00\1c\08\01\00\38\08\01\00"
+    "\44\08\01\00\50\08\01\00\a4\08\01\00\a8\08\01\00\b4\08\01\00\c8\08\01\00"
+    "\f4\08\01\00\20\09\01\00\2c\09\01\00\30\09\01\00\3c\09\01\00\40\09\01\00"
+    "\4c\09\01\00\50\09\01\00\74\09\01\00\78\09\01\00\d4\09\01\00\e0\09\01\00"
+    "\04\0a\01\00\28\0a\01\00\54\0a\01\00\70\0a\01\00\7c\0a\01\00\81\0a\01\00"
+    "\18\0c\01\00\29\0c\01\00\54\0c\01\00\01\23\01\00\e4\24\01\00\51\27\01\00"
+    "\04\28\01\00\b1\3b\01\00\a4\3c\01\00\00\60\01\00\2c\67\01\00\58\67\01\00"
+    "\7c\67\01\00\90\67\01\00\a4\67\01\00\e9\67\01\00\f4\67\01\00\00\68\01\00"
+    "\34\69\01\00\38\69\01\00\44\69\01\00\68\69\01\00\74\69\01\00\80\69\01\00"
+    "\44\6b\01\00\78\6b\01\00\84\6b\01\00\00\6c\01\00\bc\6c\01\00\00\6d\01\00"
+    "\3c\6d\01\00\40\6d\01\00\7c\6d\01\00\80\6d\01\00\bc\6d\01\00\c0\6d\01\00"
+    "\fc\6d\01\00\00\6e\01\00\3c\6e\01\00\40\6e\01\00\7c\6e\01\00\80\6e\01\00"
+    "\bc\6e\01\00\c0\6e\01\00\fc\6e\01\00\78\71\01\00\84\71\01\00\02\80\01\00"
+    "\0c\80\01\00\28\80\01\00\39\80\01\00\44\80\01\00\09\81\01\00\54\81\01\00"
+    "\88\81\01\00\b4\81\01\00\c1\81\01\00\d8\81\01\00\ec\81\01\00\08\82\01\00"
+    "\bc\84\01\00\e8\84\01\00\04\85\01\00\08\85\01\00\dc\87\01\00\e0\87\01\00"
+    "\04\88\01\00\28\88\01\00\84\89\01\00\88\89\01\00\7c\8c\01\00\91\8c\01\00"
+    "\b4\8c\01\00\00\8d\01\00\04\8e\01\00\80\8f\01\00\04\90\01\00\01\91\01\00"
+    "\54\91\01\00\41\92\01\00\84\92\01\00\89\92\01\00\04\93\01\00\01\94\01\00"
+    "\54\94\01\00\89\95\01\00\04\96\01\00\00\a0\01\00\04\6e\02\00\00\70\02\00"
+    "\6c\24\05\00\80\26\05\00\f4\27\05\00\00\28\05\00\6c\30\05\00\80\30\05\00"
+    "\01\31\05\00\50\31\05\00\64\31\05\00\00\32\05\00\7c\33\05\00\f8\33\05\00"
+    "\f4\34\05\00\00\35\05\00\31\37\05\00\84\37\05\00\b8\38\05\00\04\39\05\00"
+    "\10\39\05\00\4c\3c\05\00\58\3c\05\00\5c\3e\05\00\80\3e\05\00\94\3e\05\00"
+    "\98\3e\05\00\a4\3e\05\00\a8\3e\05\00\d4\3e\05\00\90\3f\05\00\14\40\05\00"
+    "\18\40\05\00\34\40\05\00\38\40\05\00\5c\40\05\00\60\40\05\00\1c\41\05\00"
+    "\81\41\05\00\b4\41\05\00\00\42\05\00\a4\43\05\00\10\44\05\00\a4\45\05\00"
+    "\81\46\05\00\d4\46\05\00\90\47\05\00\c4\47\05\00\d8\47\05\00\e4\47\05\00"
+    "\e8\47\05\00\fc\47\05\00\01\48\05\00\50\48\05\00\34\49\05\00\80\49\05\00"
+    "\3c\4a\05\00\00\4b\05\00\ec\4b\05\00\20\4c\05\00\9c\4d\05\00\78\4e\05\00"
+    "\81\4e\05\00\d4\4e\05\00\00\4f\05\00\2c\4f\05\00\30\4f\05\00\81\4f\05\00"
+    "\d0\4f\05\00\fc\4f\05\00\00\50\05\00\4c\51\05\00\00\52\05\00\1c\52\05\00"
+    "\20\52\05\00\64\52\05\00\81\52\05\00\d4\52\05\00\00\53\05\00\bc\53\05\00"
+    "\d0\53\05\00\dc\53\05\00\f0\53\05\00\84\55\05\00\88\55\05\00\94\55\05\00"
+    "\a8\55\05\00\bc\55\05\00\c8\55\05\00\f4\55\05\00\00\56\05\00\0c\56\05\00"
+    "\10\56\05\00\1c\56\05\00\d8\56\05\00\f4\56\05\00\00\57\05\00\5c\57\05\00"
+    "\90\57\05\00\ac\57\05\00\08\58\05\00\3c\58\05\00\48\58\05\00\7c\58\05\00"
+    "\88\58\05\00\bc\58\05\00\00\59\05\00\3c\59\05\00\40\59\05\00\7c\59\05\00"
+    "\80\59\05\00\dc\5a\05\00\e0\5a\05\00\54\5b\05\00\80\5b\05\00\1c\5f\05\00"
+    "\81\5f\05\00\d4\5f\05\00\00\60\05\00\24\bd\06\00\80\bd\06\00\3c\be\06\00"
+    "\58\be\06\00\e4\bf\06\00\00\c8\07\00\74\d3\07\00\80\d3\07\00\d4\d6\07\00"
+    "\00\d8\07\00\3c\d8\07\00\98\d8\07\00\c4\d8\07\00\e8\d8\07\00\f4\d8\07\00"
+    "\f8\d8\07\00\4c\d9\07\00\50\d9\07\00\bc\d9\07\00\c0\d9\07\00\ec\d9\07\00"
+    "\f0\d9\07\00\fc\d9\07\00\00\da\07\00\14\da\07\00\18\da\07\00\2c\da\07\00"
+    "\30\da\07\00\94\dd\07\00\98\de\07\00\f4\e9\07\00\80\ea\07\00\84\ec\07\00"
+    "\90\ec\07\00\44\ee\07\00\80\ef\07\00\e4\ef\07\00\80\f3\07\00\ac\f3\07\00"
+    "\b0\f3\07\00\ec\f7\07\00\81\f8\07\00\d4\f8\07\00\08\f9\07\00\dc\f9\07\00"
+    "\08\fa\07\00\dc\fa\07\00\30\fb\07\00\fc\fd\07\00\10\fe\07\00\44\fe\07\00"
+    "\50\fe\07\00\84\fe\07\00\90\fe\07\00\c4\fe\07\00\d0\fe\07\00\ec\fe\07\00"
+    "\00\00\08\00\64\00\08\00\68\00\08\00\3c\01\08\00\40\01\08\00\dc\01\08\00"
+    "\e0\01\08\00\f4\01\08\00\f8\01\08\00\74\02\08\00\80\02\08\00\f4\02\08\00"
+    "\00\04\08\00\dc\07\08\00\39\08\08\00\a4\09\08\00\01\0a\08\00\cc\0b\08\00"
+    "\51\0c\08\00\64\0c\08\00\00\14\08\00\ec\14\08\00\00\15\08\00\8c\16\08\00"
+    "\09\17\08\00\e4\17\08\00\00\18\08\00\01\19\08\00\24\19\08\00\68\19\08\00"
+    "\09\1a\08\00\10\1a\08\00\51\1a\08\00\5c\1a\08\00\80\1a\08\00\b4\1b\08\00"
+    "\00\1c\08\00\f4\1c\08\00\00\1d\08\00\24\1e\08\00\40\1e\08\00\84\1e\08\00"
+    "\89\1e\08\00\b4\1e\08\00\00\20\08\00\f4\24\08\00\01\25\08\00\54\25\08\00"
+    "\80\25\08\00\a4\26\08\00\c0\26\08\00\e4\27\08\00\00\28\08\00\44\29\08\00"
+    "\80\29\08\00\24\2b\08\00\80\2b\08\00\dc\2b\08\00\e0\2b\08\00\5c\2c\08\00"
+    "\60\2c\08\00\9c\2c\08\00\a0\2c\08\00\b4\2c\08\00\b8\2c\08\00\14\2d\08\00"
+    "\18\2d\08\00\94\2d\08\00\98\2d\08\00\d4\2d\08\00\d8\2d\08\00\ec\2d\08\00"
+    "\00\30\08\00\bc\39\08\00\00\3a\08\00\b4\3a\08\00\00\3b\08\00\44\3b\08\00"
+    "\00\3c\08\00\34\3c\08\00\38\3c\08\00\8c\3d\08\00\90\3d\08\00\dc\3d\08\00"
+    "\00\40\08\00\34\40\08\00\40\40\08\00\4c\40\08\00\50\40\08\00\b4\41\08\00"
+    "\b8\41\08\00\cc\41\08\00\e0\41\08\00\ec\41\08\00\f8\41\08\00\b4\42\08\00"
+    "\c1\42\08\00\00\43\08\00\bc\43\08\00\c9\43\08\00\00\44\08\00\fc\44\08\00"
+    "\39\45\08\00\84\45\08\00\00\47\08\00\9c\47\08\00\a0\47\08\00\b4\47\08\00"
+    "\d9\47\08\00\00\48\08\00\b1\48\08\00\e4\48\08\00\00\49\08\00\d4\49\08\00"
+    "\00\4c\08\00\c4\4d\08\00\e1\4d\08\00\f0\4d\08\00\01\4e\08\00\84\4e\08\00"
+    "\91\4e\08\00\00\50\08\00\0c\50\08\00\80\50\08\00\a4\50\08\00\a8\50\08\00"
+    "\c4\50\08\00\c8\50\08\00\b4\51\08\00\01\52\08\00\4c\52\08\00\00\53\08\00"
+    "\e9\53\08\00\fc\53\08\00\00\54\08\00\e9\54\08\00\04\55\08\00\00\56\08\00"
+    "\44\56\08\00\48\56\08\00\2c\57\08\00\59\57\08\00\84\57\08\00\00\58\08\00"
+    "\b4\59\08\00\00\5a\08\00\b4\5a\08\00\c1\5a\08\00\00\5b\08\00\9c\5b\08\00"
+    "\c1\5b\08\00\00\5c\08\00\94\5c\08\00\49\5d\08\00\84\5d\08\00\00\60\08\00"
+    "\4c\62\08\00\00\64\08\00\9c\65\08\00\00\66\08\00\9c\67\08\00\d1\67\08\00"
+    "\00\68\08\00\24\69\08\00\81\69\08\00\d4\69\08\00\01\73\08\00\fc\73\08\00"
+    "\00\74\08\00\54\75\08\00\80\75\08\00\94\75\08\00\00\78\08\00\e9\78\08\00"
+    "\38\79\08\00\44\79\08\00\80\79\08\00\34\7a\08\00\89\7a\08\00\ac\7a\08\00"
+    "\80\7b\08\00\14\7c\08\00\80\7d\08\00\29\7e\08\00\64\7e\08\00\00\7f\08\00"
+    "\bc\7f\08\00\18\80\08\00\c4\81\08\00\91\82\08\00\84\83\08\00\88\83\08\00"
+    "\9c\83\08\00\a8\83\08\00\b4\83\08\00\18\84\08\00\84\85\08\00\80\86\08\00"
+    "\4c\87\08\00\81\87\08\00\d4\87\08\00\18\88\08\00\3c\89\08\00\b1\89\08\00"
+    "\04\8a\08\00\20\8a\08\00\2c\8a\08\00\38\8a\08\00\44\8a\08\00\80\8a\08\00"
+    "\9c\8b\08\00\b0\8b\08\00\bc\8b\08\00\18\8c\08\00\9c\8d\08\00\08\8e\08\00"
+    "\2c\8e\08\00\81\8e\08\00\d0\8e\08\00\dc\8e\08\00\e0\8e\08\00\ec\8e\08\00"
+    "\09\8f\08\00\ac\8f\08\00\00\90\08\00\94\90\08\00\98\90\08\00\64\91\08\00"
+    "\f8\91\08\00\0c\92\08\00\00\94\08\00\3c\94\08\00\40\94\08\00\4c\94\08\00"
+    "\50\94\08\00\74\94\08\00\78\94\08\00\f4\94\08\00\f8\94\08\00\4c\95\08\00"
+    "\80\95\08\00\fc\96\08\00\81\97\08\00\d4\97\08\00\28\98\08\00\6c\98\08\00"
+    "\78\98\08\00\8c\98\08\00\98\98\08\00\4c\99\08\00\50\99\08\00\8c\99\08\00"
+    "\90\99\08\00\a4\99\08\00\a8\99\08\00\d4\99\08\00\e8\99\08\00\f4\99\08\00"
+    "\80\9a\08\00\8c\9a\08\00\e8\9a\08\00\14\9b\08\00\00\a0\08\00\ac\a1\08\00"
+    "\38\a2\08\00\5c\a2\08\00\81\a2\08\00\d4\a2\08\00\f8\a2\08\00\14\a3\08\00"
+    "\00\a4\08\00\84\a5\08\00\20\a6\08\00\34\a6\08\00\38\a6\08\00\44\a6\08\00"
+    "\81\a6\08\00\d4\a6\08\00\00\ac\08\00\7c\ad\08\00\c0\ae\08\00\e4\ae\08\00"
+    "\00\b0\08\00\84\b1\08\00\20\b2\08\00\2c\b2\08\00\81\b2\08\00\d4\b2\08\00"
+    "\00\b4\08\00\5c\b5\08\00\c0\b5\08\00\cc\b5\08\00\01\b6\08\00\54\b6\08\00"
+    "\00\b8\08\00\dc\b8\08\00\81\b9\08\00\e4\b9\08\00\00\ba\08\00\3c\ba\08\00"
+    "\00\c0\08\00\64\c1\08\00\00\c5\08\00\01\c7\08\00\9c\c7\08\00\f8\c7\08\00"
+    "\3c\c8\08\00\48\c8\08\00\54\c8\08\00\60\c8\08\00\a4\c8\08\00\a8\c8\08\00"
+    "\bc\c8\08\00\c0\c8\08\00\84\c9\08\00\f8\c9\08\00\04\ca\08\00\08\ca\08\00"
+    "\14\ca\08\00\81\ca\08\00\d4\ca\08\00\00\cd\08\00\44\cd\08\00\50\cd\08\00"
+    "\8c\ce\08\00\08\cf\08\00\14\cf\08\00\18\cf\08\00\24\cf\08\00\00\d0\08\00"
+    "\0c\d0\08\00\58\d0\08\00\9c\d1\08\00\d0\d1\08\00\dc\d1\08\00\80\d2\08\00"
+    "\8c\d2\08\00\e0\d2\08\00\54\d4\08\00\e8\d4\08\00\f4\d4\08\00\80\d5\08\00"
+    "\cc\d7\08\00\00\e0\08\00\4c\e0\08\00\50\e0\08\00\7c\e1\08\00\00\e2\08\00"
+    "\0c\e2\08\00\81\e2\08\00\6c\e3\08\00\90\e3\08\00\84\e4\08\00\00\e8\08\00"
+    "\3c\e8\08\00\40\e8\08\00\54\e8\08\00\58\e8\08\00\8c\e9\08\00\30\ea\08\00"
+    "\3c\ea\08\00\81\ea\08\00\d4\ea\08\00\00\eb\08\00\34\eb\08\00\38\eb\08\00"
+    "\4c\eb\08\00\50\eb\08\00\54\ec\08\00\c0\ec\08\00\cc\ec\08\00\01\ed\08\00"
+    "\54\ed\08\00\00\f7\08\00\9c\f7\08\00\10\f8\08\00\1c\f8\08\00\20\f8\08\00"
+    "\8c\f8\08\00\90\f8\08\00\a4\f9\08\00\81\fa\08\00\d4\fa\08\00\80\fd\08\00"
+    "\8c\fd\08\00\01\fe\08\00\ac\fe\08\00\00\00\09\00\d4\1c\09\00\01\20\09\00"
+    "\7c\23\09\00\00\24\09\00\24\2a\09\00\80\7c\09\00\8c\7f\09\00\00\80\09\00"
+    "\84\a1\09\00\08\a2\09\00\3c\a2\09\00\00\20\0a\00\3c\32\0a\00\00\40\0b\00"
+    "\cc\51\0b\00\00\52\0b\00\fc\52\0b\00\01\53\0b\00\54\53\0b\00\80\53\0b\00"
+    "\fc\55\0b\00\01\56\0b\00\54\56\0b\00\80\56\0b\00\74\57\0b\00\00\58\0b\00"
+    "\84\59\0b\00\00\5a\0b\00\24\5a\0b\00\81\5a\0b\00\d4\5a\0b\00\d9\5a\0b\00"
+    "\14\5b\0b\00\18\5b\0b\00\c4\5b\0b\00\e8\5b\0b\00\84\5c\0b\00\00\72\0b\00"
+    "\01\74\0b\00\bc\74\0b\00\00\78\0b\00\5c\7a\0b\00\80\7a\0b\00\8c\7a\0b\00"
+    "\98\7c\0b\00\04\7d\0b\00\00\7f\0b\00\14\7f\0b\00\18\7f\0b\00\24\7f\0b\00"
+    "\00\80\0b\00\c4\3f\0c\00\00\40\0c\00\b4\66\0c\00\00\68\0c\00\4c\68\0c\00"
+    "\80\7f\0d\00\a4\7f\0d\00\a8\7f\0d\00\e4\7f\0d\00\e8\7f\0d\00\fc\7f\0d\00"
+    "\00\80\0d\00\1c\89\0d\00\90\89\0d\00\9c\89\0d\00\80\8a\0d\00\9c\8a\0d\00"
+    "\a8\8a\0d\00\b4\8a\0d\00\20\8b\0d\00\44\8b\0d\00\80\8b\0d\00\e4\97\0d\00"
+    "\00\e0\0d\00\5c\e3\0d\00\80\e3\0d\00\ec\e3\0d\00\00\e4\0d\00\4c\e4\0d\00"
+    "\80\e4\0d\00\d4\e4\0d\00\01\96\0e\00\a4\96\0e\00\01\97\0e\00\a4\97\0e\00"
+    "\01\9b\0e\00\cc\9b\0e\00\00\a0\0e\00\ac\a2\0e\00\b0\a2\0e\00\ec\a4\0e\00"
+    "\f0\a4\0e\00\04\a5\0e\00\10\a5\0e\00\1c\a5\0e\00\28\a5\0e\00\3c\a5\0e\00"
+    "\48\a5\0e\00\6c\a5\0e\00\70\a5\0e\00\d4\a5\0e\00\d8\a5\0e\00\e4\a5\0e\00"
+    "\e8\a5\0e\00\24\a6\0e\00\28\a6\0e\00\34\a8\0e\00\38\a8\0e\00\5c\a8\0e\00"
+    "\68\a8\0e\00\ac\a8\0e\00\b0\a8\0e\00\ec\a8\0e\00\f0\a8\0e\00\d4\a9\0e\00"
+    "\d8\a9\0e\00\fc\a9\0e\00\00\aa\0e\00\2c\aa\0e\00\30\aa\0e\00\3c\aa\0e\00"
+    "\50\aa\0e\00\8c\aa\0e\00\90\aa\0e\00\34\b5\0e\00\40\b5\0e\00\0c\b6\0e\00"
+    "\10\b6\0e\00\dc\b6\0e\00\e0\b6\0e\00\dc\b7\0e\00\e0\b7\0e\00\ac\b8\0e\00"
+    "\b0\b8\0e\00\ac\b9\0e\00\b0\b9\0e\00\7c\ba\0e\00\80\ba\0e\00\7c\bb\0e\00"
+    "\80\bb\0e\00\4c\bc\0e\00\50\bc\0e\00\4c\bd\0e\00\50\bd\0e\00\1c\be\0e\00"
+    "\20\be\0e\00\64\be\0e\00\71\be\0e\00\04\c0\0e\00\00\f8\0e\00\fc\f8\0e\00"
+    "\28\f9\0e\00\5c\f9\0e\00\80\01\0f\00\74\03\0f\00\00\08\0f\00\6c\09\0f\00"
+    "\b8\09\0f\00\f4\09\0f\00\01\0a\0f\00\54\0a\0f\00\70\0a\0f\00\7c\0a\0f\00"
+    "\80\14\0f\00\74\15\0f\00\00\16\0f\00\64\17\0f\00\81\17\0f\00\d4\17\0f\00"
+    "\80\26\0f\00\64\27\0f\00\81\27\0f\00\d4\27\0f\00\00\3f\0f\00\3c\3f\0f\00"
+    "\40\3f\0f\00\64\3f\0f\00\68\3f\0f\00\7c\3f\0f\00\80\3f\0f\00\fc\3f\0f\00"
+    "\00\40\0f\00\2c\46\0f\00\39\46\0f\00\84\46\0f\00\00\48\0f\00\24\4a\0f\00"
+    "\58\4a\0f\00\64\4a\0f\00\81\4a\0f\00\d4\4a\0f\00\89\63\0f\00\64\65\0f\00"
+    "\69\65\0f\00\84\65\0f\00\89\65\0f\00\ac\65\0f\00\09\68\0f\00\74\69\0f\00"
+    "\79\69\0f\00\f4\69\0f\00\00\70\0f\00\24\70\0f\00\28\70\0f\00\04\71\0f\00"
+    "\08\71\0f\00\1c\71\0f\00\20\71\0f\00\2c\71\0f\00\38\71\0f\00\44\71\0f\00"
+    "\48\71\0f\00\9c\71\0f\00\a0\71\0f\00\c4\71\0f\00\c8\71\0f\00\d4\71\0f\00"
+    "\d8\71\0f\00\e4\71\0f\00\10\72\0f\00\1c\72\0f\00\38\72\0f\00\44\72\0f\00"
+    "\48\72\0f\00\54\72\0f\00\58\72\0f\00\64\72\0f\00\68\72\0f\00\84\72\0f\00"
+    "\88\72\0f\00\9c\72\0f\00\a0\72\0f\00\ac\72\0f\00\b8\72\0f\00\c4\72\0f\00"
+    "\c8\72\0f\00\d4\72\0f\00\d8\72\0f\00\e4\72\0f\00\e8\72\0f\00\f4\72\0f\00"
+    "\f8\72\0f\00\04\73\0f\00\08\73\0f\00\1c\73\0f\00\20\73\0f\00\2c\73\0f\00"
+    "\38\73\0f\00\5c\73\0f\00\60\73\0f\00\9c\73\0f\00\a0\73\0f\00\c4\73\0f\00"
+    "\c8\73\0f\00\ec\73\0f\00\f0\73\0f\00\fc\73\0f\00\00\74\0f\00\54\74\0f\00"
+    "\58\74\0f\00\e4\74\0f\00\08\75\0f\00\24\75\0f\00\28\75\0f\00\54\75\0f\00"
+    "\58\75\0f\00\e4\75\0f\00\01\88\0f\00\6c\88\0f\00\81\df\0f\00\d4\df\0f\00"
+    "\00\00\10\00\04\37\15\00\00\38\15\00\d4\b9\15\00\00\ba\15\00\f4\c0\15\00"
+    "\00\c1\15\00\14\75\16\00\80\75\16\00\0c\5f\17\00\80\5f\17\00\f4\72\17\00"
+    "\00\c0\17\00\f4\d0\17\00\00\00\18\00\5c\9a\18\00\80\9a\18\00\84\1d\19\00")
 
   ;; bump allocator, 64 byte aligned, zeroed (nothing is ever freed)
   (func $alloc (export "alloc") (param $n i32) (result i32)
@@ -302,16 +568,26 @@
 
   ;; ---- the tokenizer (tokenizer\tok.asm, tokenizer\pretok.asm)
 
-  ;; p = tokenizer.bin in memory. 1 if it's one
+  ;; p = a tokenizer file in memory. 1 if it's one
   (func (export "tok_load") (param $p i32) (param $len i32) (result i32)
     (local $nm i32) (local $i i32) (local $key i32) (local $h i32) (local $keys i32) (local $vals i32)
     (local $toff i32) (local $off i32) (local $m i32) (local $a i32) (local $b i32) (local $blob i32)
-    (local $names i32) (local $nq i32) (local $n i32)
-    (if (i64.ne (i64.load (local.get $p)) (i64.const 0x31525A4B4F544E4D))   ;; MNTOKZR1
+    (local $names i32) (local $nq i32) (local $n i32) (local $llama i32) (local $old i32)
+    ;; a file that's turned down must leave the one before it as it was
+    (if (i32.lt_u (local.get $len) (i32.const 32)) (then (return (i32.const 0))))
+    (local.set $llama (i64.eq (i64.load (local.get $p)) (i64.const 0x32525A4B4F544E4D)))  ;; MNTOKZR2
+    (if (i32.and (i32.eqz (local.get $llama))
+                 (i64.ne (i64.load (local.get $p)) (i64.const 0x31525A4B4F544E4D)))   ;; MNTOKZR1
       (then (return (i32.const 0))))
     (if (i32.ne (i32.load offset=8 (local.get $p)) (i32.const 32768)) (then (return (i32.const 0))))
     (if (i32.ne (i32.load offset=16 (local.get $p)) (i32.const 32752)) (then (return (i32.const 0))))
     (local.set $nm (i32.load offset=12 (local.get $p)))
+    (if (i32.gt_u (local.get $nm) (i32.shr_u (i32.sub (local.get $len) (i32.const 32)) (i32.const 2)))
+      (then (return (i32.const 0))))                        ;; cut short
+    ;; two merges making one token only shows at the very end, so keep the globals
+    (local.set $old (call $alloc (i32.const 52)))
+    (memory.copy (local.get $old) (global.get $NMERGES) (i32.const 52))
+    (i32.store (global.get $LLAMA) (local.get $llama))
     (i32.store (global.get $NMERGES) (local.get $nm))
     (i64.store (global.get $THASH) (i64.load offset=24 (local.get $p)))
     (i32.store (global.get $MERGES) (i32.add (local.get $p) (i32.const 32)))
@@ -407,7 +683,52 @@
       (br_if $sn (i32.lt_u (local.get $i) (i32.const 32768))))
 
     (i32.store (global.get $WORK) (call $alloc (i32.const 131072)))
+    (if (i32.eqz (i32.load (global.get $LLAMA))) (then (return (i32.const 1))))
+
+    ;; v2 also wants the classes, and tokens looked up by their bytes
+    (i32.store (global.get $UNI) (call $alloc (i32.const 6216)))
+    (memory.init $uni (i32.load (global.get $UNI)) (i32.const 0) (i32.const 6216))
+    (i32.store (global.get $WORDS) (call $alloc (i32.const 524288)))
+    (local.set $i (i32.const 256))
+    (block $wd (loop $wl
+      (br_if $wd (i32.ge_u (local.get $i) (i32.add (local.get $nm) (i32.const 256))))
+      (local.set $h (call $wslot (call $tptr (local.get $i)) (call $tlen (local.get $i))))
+      (if (i32.load (local.get $h))                        ;; two merges make the same token
+        (then
+          (memory.copy (global.get $NMERGES) (local.get $old) (i32.const 52))
+          (return (i32.const 0))))
+      (i32.store (local.get $h) (local.get $i))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $wl)))
     (i32.const 1))
+
+  ;; the slot of the token with exactly these n bytes, or the empty one it would go in
+  (func $wslot (param $p i32) (param $n i32) (result i32)
+    (local $h i32) (local $i i32) (local $slot i32) (local $t i32) (local $q i32)
+    (local.set $h (i32.const 0x811c9dc5))                      ;; fnv-1a
+    (loop $hl
+      (local.set $h (i32.mul (i32.xor (local.get $h) (i32.load8_u (i32.add (local.get $p) (local.get $i))))
+                             (i32.const 0x01000193)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $hl (i32.lt_u (local.get $i) (local.get $n))))
+    (local.set $h (i32.shr_u (i32.mul (local.get $h) (i32.const 0x9e3779b1)) (i32.const 15)))
+    (loop $probe
+      (local.set $slot (i32.add (i32.load (global.get $WORDS)) (i32.shl (local.get $h) (i32.const 2))))
+      (local.set $t (i32.load (local.get $slot)))
+      (if (i32.eqz (local.get $t)) (then (return (local.get $slot))))
+      (if (i32.eq (call $tlen (local.get $t)) (local.get $n))
+        (then
+          (local.set $q (call $tptr (local.get $t)))
+          (local.set $i (i32.const 0))
+          (block $differ (loop $cmp
+            (br_if $differ (i32.ne (i32.load8_u (i32.add (local.get $p) (local.get $i)))
+                                   (i32.load8_u (i32.add (local.get $q) (local.get $i)))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $cmp (i32.lt_u (local.get $i) (local.get $n)))
+            (return (local.get $slot))))))
+      (local.set $h (i32.and (i32.add (local.get $h) (i32.const 1)) (i32.const 131071)))
+      (br $probe))
+    (unreachable))
 
   (func $zlen (param $p i32) (result i32)
     (local $n i32)
@@ -442,8 +763,9 @@
     (unreachable))
 
   ;; the character at p: class | length << 4. classes: 0 letter, 1 digit,
-  ;; 2 space/tab, 3 \r \n, 4 other, 5 '. non-ascii is a letter, except the
-  ;; blocks that are mostly punctuation (U+0080-00BF, U+2000-2FFF, U+3000-303F, emoji)
+  ;; 2 space/tab, 3 \r \n, 4 other, 5 '. in a v1 tokenizer non-ascii is a letter,
+  ;; except the blocks that are mostly punctuation (U+0080-00BF, U+2000-2FFF,
+  ;; U+3000-303F, emoji). v2 looks every code point up
   (func $cls (param $p i32) (param $end i32) (result i32)
     (local $c i32) (local $n i32) (local $k i32)
     (local.set $c (i32.load8_u (local.get $p)))
@@ -461,6 +783,7 @@
         (if (i32.eq (local.get $c) (i32.const 13)) (then (return (i32.const 0x13))))
         (if (i32.eq (local.get $c) (i32.const 39)) (then (return (i32.const 0x15))))
         (return (i32.const 0x14))))
+    (if (i32.load (global.get $LLAMA)) (then (return (call $ucls (local.get $p) (local.get $end)))))
     (if (i32.lt_u (local.get $c) (i32.const 0xc0)) (then (return (i32.const 0x10))))  ;; stray continuation
     (local.set $k (i32.const 0))
     (if (i32.lt_u (local.get $c) (i32.const 0xe0))
@@ -488,6 +811,54 @@
     (if (i32.gt_u (i32.add (local.get $p) (local.get $n)) (local.get $end))
       (then (local.set $n (i32.sub (local.get $end) (local.get $p)))))
     (i32.or (local.get $k) (i32.shl (local.get $n) (i32.const 4))))
+
+  ;; the rest of $cls for llama-bpe. decodes the way llama.cpp does: a bad byte is
+  ;; one U+FFFD (a symbol) by itself
+  (func $ucls (param $p i32) (param $end i32) (result i32)
+    (local $c i32) (local $n i32) (local $min i32) (local $i i32) (local $b i32)
+    (local $key i32) (local $lo i32) (local $hi i32) (local $mid i32)
+    (local.set $c (i32.load8_u (local.get $p)))
+    (block $bad
+      (br_if $bad (i32.or (i32.lt_u (local.get $c) (i32.const 0xc0)) (i32.ge_u (local.get $c) (i32.const 0xf8))))
+      (if (i32.lt_u (local.get $c) (i32.const 0xe0))
+        (then
+          (local.set $n (i32.const 2))
+          (local.set $min (i32.const 0x80))           ;; smallest code point this length may hold
+          (local.set $c (i32.and (local.get $c) (i32.const 0x1f))))
+        (else
+          (if (i32.lt_u (local.get $c) (i32.const 0xf0))
+            (then
+              (local.set $n (i32.const 3))
+              (local.set $min (i32.const 0x800))
+              (local.set $c (i32.and (local.get $c) (i32.const 0x0f))))
+            (else
+              (local.set $n (i32.const 4))
+              (local.set $min (i32.const 0x10000))
+              (local.set $c (i32.and (local.get $c) (i32.const 0x07)))))))
+      (br_if $bad (i32.gt_u (i32.add (local.get $p) (local.get $n)) (local.get $end)))
+      (local.set $i (i32.const 1))
+      (loop $cont
+        (local.set $b (i32.xor (i32.load8_u (i32.add (local.get $p) (local.get $i))) (i32.const 0x80)))
+        (br_if $bad (i32.ge_u (local.get $b) (i32.const 0x40)))
+        (local.set $c (i32.or (i32.shl (local.get $c) (i32.const 6)) (local.get $b)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $cont (i32.lt_u (local.get $i) (local.get $n))))
+      (br_if $bad (i32.or (i32.lt_u (local.get $c) (local.get $min)) (i32.gt_u (local.get $c) (i32.const 0x10ffff))))
+      ;; last range starting at or below it
+      (local.set $key (i32.or (i32.shl (local.get $c) (i32.const 3)) (i32.const 7)))
+      (local.set $hi (i32.const 1554))
+      (block $found (loop $find
+        (local.set $mid (i32.shr_u (i32.add (local.get $lo) (local.get $hi)) (i32.const 1)))
+        (br_if $found (i32.eq (local.get $mid) (local.get $lo)))
+        (if (i32.gt_u (i32.load (i32.add (i32.load (global.get $UNI)) (i32.shl (local.get $mid) (i32.const 2))))
+                      (local.get $key))
+          (then (local.set $hi (local.get $mid)))
+          (else (local.set $lo (local.get $mid))))
+        (br $find)))
+      (return (i32.or
+        (i32.and (i32.load (i32.add (i32.load (global.get $UNI)) (i32.shl (local.get $lo) (i32.const 2)))) (i32.const 7))
+        (i32.shl (local.get $n) (i32.const 4)))))
+    (i32.const 0x14))
 
   ;; a run of letters from p, where the first one is n bytes
   (func $letters (param $p i32) (param $end i32) (param $n i32) (result i32)
@@ -522,24 +893,30 @@
   ;; a whitespace run. with newlines in it: up to the last newline. otherwise all
   ;; but the last char, which goes with the word after (unless it's the end)
   (func $space (param $s i32) (param $end i32) (result i32)
-    (local $p i32) (local $nl i32) (local $c i32)
+    (local $p i32) (local $nl i32) (local $x i32) (local $c i32) (local $q i32)
     (local.set $p (local.get $s))
     (block $d (loop $l
       (br_if $d (i32.ge_u (local.get $p) (local.get $end)))
-      (local.set $c (i32.load8_u (local.get $p)))
-      (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13)))
+      (local.set $x (call $cls (local.get $p) (local.get $end)))
+      (local.set $c (i32.and (local.get $x) (i32.const 15)))
+      (if (i32.eq (local.get $c) (i32.const 3))
         (then
           (local.set $p (i32.add (local.get $p) (i32.const 1)))
           (local.set $nl (local.get $p))
           (br $l)))
-      (br_if $d (i32.and (i32.ne (local.get $c) (i32.const 32))
-                         (i32.ge_u (i32.sub (local.get $c) (i32.const 9)) (i32.const 4))))
-      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $d (i32.ne (local.get $c) (i32.const 2)))
+      (local.set $p (i32.add (local.get $p) (i32.shr_u (local.get $x) (i32.const 4))))
       (br $l)))
     (if (local.get $nl) (then (return (local.get $nl))))
     (if (i32.ge_u (local.get $p) (local.get $end)) (then (return (local.get $p))))
-    (if (i32.gt_u (i32.sub (local.get $p) (i32.const 1)) (local.get $s))
-      (then (return (i32.sub (local.get $p) (i32.const 1)))))
+    ;; back to where the last one starts (v2 has spaces of 2 and 3 bytes)
+    (local.set $q (i32.sub (local.get $p) (i32.const 1)))
+    (block $none (loop $back
+      (br_if $none (i32.le_u (local.get $q) (local.get $s)))
+      (if (i32.ne (i32.and (i32.load8_u (local.get $q)) (i32.const 0xc0)) (i32.const 0x80))
+        (then (return (local.get $q))))
+      (local.set $q (i32.sub (local.get $q) (i32.const 1)))
+      (br $back)))
     (local.get $p))
 
   ;; the gpt-4 split pattern by hand (see pretok.asm). s = chunk start, returns its end
@@ -551,27 +928,33 @@
     (if (i32.eqz (local.get $c)) (then (return (call $letters (local.get $s) (local.get $end) (local.get $n)))))
     (if (i32.eq (local.get $c) (i32.const 1))
       (then
-        ;; digits, one or two
-        (local.set $p (i32.add (local.get $s) (local.get $n)))
-        (if (i32.ge_u (local.get $p) (local.get $end)) (then (return (local.get $p))))
-        (local.set $x (call $cls (local.get $p) (local.get $end)))
-        (if (i32.ne (i32.and (local.get $x) (i32.const 15)) (i32.const 1)) (then (return (local.get $p))))
-        (return (i32.add (local.get $p) (i32.shr_u (local.get $x) (i32.const 4))))))
+        ;; digits, one or two. up to three for llama-bpe
+        (local.set $p (local.get $s))
+        (local.set $d (i32.add (i32.load (global.get $LLAMA)) (i32.const 2)))
+        (loop $dg
+          (local.set $p (i32.add (local.get $p) (local.get $n)))
+          (local.set $d (i32.sub (local.get $d) (i32.const 1)))
+          (if (i32.or (i32.eqz (local.get $d)) (i32.ge_u (local.get $p) (local.get $end)))
+            (then (return (local.get $p))))
+          (local.set $x (call $cls (local.get $p) (local.get $end)))
+          (local.set $n (i32.shr_u (local.get $x) (i32.const 4)))
+          (br_if $dg (i32.eq (i32.and (local.get $x) (i32.const 15)) (i32.const 1))))
+        (return (local.get $p))))
     (if (i32.eq (local.get $c) (i32.const 3)) (then (return (call $space (local.get $s) (local.get $end)))))
     (if (i32.eq (local.get $c) (i32.const 2))
       (then
         ;; space or tab: in front of letters it joins them, a plain space also
         ;; leads punctuation
-        (if (i32.ge_u (i32.add (local.get $s) (i32.const 1)) (local.get $end))
+        (local.set $p (i32.add (local.get $s) (local.get $n)))
+        (if (i32.ge_u (local.get $p) (local.get $end))
           (then (return (call $space (local.get $s) (local.get $end)))))
-        (local.set $x (call $cls (i32.add (local.get $s) (i32.const 1)) (local.get $end)))
+        (local.set $x (call $cls (local.get $p) (local.get $end)))
         (local.set $c (i32.and (local.get $x) (i32.const 15)))
         (if (i32.eqz (local.get $c))
-          (then (return (call $letters (i32.add (local.get $s) (i32.const 1)) (local.get $end)
-                                       (i32.shr_u (local.get $x) (i32.const 4))))))
+          (then (return (call $letters (local.get $p) (local.get $end) (i32.shr_u (local.get $x) (i32.const 4))))))
         (if (i32.and (i32.eq (i32.load8_u (local.get $s)) (i32.const 32))
                      (i32.or (i32.eq (local.get $c) (i32.const 4)) (i32.eq (local.get $c) (i32.const 5))))
-          (then (return (call $prun (i32.add (local.get $s) (i32.const 1)) (local.get $end)))))
+          (then (return (call $prun (local.get $p) (local.get $end)))))
         (return (call $space (local.get $s) (local.get $end)))))
     (if (i32.eq (local.get $c) (i32.const 5))
       (then
@@ -607,6 +990,14 @@
       (then
         (i32.store16 (local.get $out) (i32.load8_u (local.get $src)))
         (return (i32.const 1))))
+    ;; llama.cpp takes a chunk that is a token as a whole, whatever the merges would make of it
+    (if (i32.and (i32.load (global.get $LLAMA)) (i32.le_u (local.get $n) (i32.const 256)))   ;; no token is longer
+      (then
+        (local.set $t (i32.load (call $wslot (local.get $src) (local.get $n))))
+        (if (local.get $t)
+          (then
+            (i32.store16 (local.get $out) (local.get $t))
+            (return (i32.const 1))))))
     (local.set $w (i32.load (global.get $WORK)))
     (loop $ld
       (i32.store16 (i32.add (local.get $w) (i32.shl (local.get $i) (i32.const 1)))
@@ -701,8 +1092,16 @@
   (func (export "eng_load") (param $p i32) (param $len i32) (result i32)
     (local $q i32) (local $l i32) (local $m i32) (local $t i32) (local $i i32) (local $hd i32)
     (local $lb f64) (local $f f64) (local $s f64) (local $c f64) (local $tab i32) (local $mc i32)
-    (if (i64.ne (i64.load (local.get $p)) (i64.const 0x314C45444F4D4E4D))   ;; MNMODEL1
-      (then (return (i32.const 0))))
+    (if (i32.lt_u (local.get $len) (i32.const 4096)) (then (return (i32.const 0))))
+    ;; MNMODEL1 has one table (header 96 = 0), MNMODEL2 has a second one there
+    (if (i64.eq (i64.load (local.get $p)) (i64.const 0x314C45444F4D4E4D))   ;; MNMODEL1
+      (then (if (i64.ne (i64.load offset=96 (local.get $p)) (i64.const 0))
+        (then (return (i32.const 0)))))
+      (else
+        (if (i64.ne (i64.load (local.get $p)) (i64.const 0x324C45444F4D4E4D))   ;; MNMODEL2
+          (then (return (i32.const 0))))
+        (if (i64.eqz (i64.load offset=96 (local.get $p)))
+          (then (return (i32.const 0))))))
     (i32.store (global.get $L) (i32.load offset=8 (local.get $p)))
     (i32.store (global.get $D) (i32.load offset=16 (local.get $p)))
     (i32.store (global.get $H) (i32.load offset=24 (local.get $p)))
@@ -725,6 +1124,15 @@
     ;; the tensors, in file order
     (local.set $q (call $mxset (global.get $E) (i32.add (local.get $p) (i32.const 4096))
       (i32.load (global.get $V)) (i32.load (global.get $D)) (i32.load (global.get $QT))))
+    ;; header 96 is 0 for tied tables. otherwise it's where U starts, right behind E
+    (if (i64.eqz (i64.load offset=96 (local.get $p)))
+      (then (memory.copy (global.get $U) (global.get $E) (i32.const 20)))
+      (else
+        (if (i64.ne (i64.load offset=96 (local.get $p))
+                    (i64.extend_i32_u (i32.sub (local.get $q) (local.get $p))))
+          (then (return (i32.const 0))))
+        (local.set $q (call $mxset (global.get $U) (local.get $q)
+          (i32.load (global.get $V)) (i32.load (global.get $D)) (i32.load (global.get $QT))))))
     (local.set $m (call $alloc (i32.shl (i32.load (global.get $L)) (i32.const 7))))
     (i32.store (global.get $LAYERS) (local.get $m))
     (block $ld (loop $layer
@@ -741,6 +1149,12 @@
       (local.set $l (i32.add (local.get $l) (i32.const 1)))
       (br $layer)))
     (i32.store (global.get $NORMS) (local.get $q))
+    ;; a cut file: the norms, 2L+1 rows of D, don't all fit
+    (if (i32.gt_u (i32.add (i32.sub (local.get $q) (local.get $p))
+                    (i32.mul (i32.add (i32.shl (i32.load (global.get $L)) (i32.const 1)) (i32.const 1))
+                             (i32.shl (i32.load (global.get $D)) (i32.const 2))))
+                  (local.get $len))
+      (then (return (i32.const 0))))
 
     ;; kv cache and working buffers
     (local.set $t (i32.mul (i32.mul (i32.load (global.get $L)) (i32.load (global.get $T))) (i32.load (global.get $KVD))))
@@ -1184,7 +1598,7 @@
         (call $rmsnorm (i32.load (global.get $X))
           (i32.add (i32.load (global.get $NORMS)) (i32.shl (i32.mul (i32.load (global.get $L)) (local.get $d)) (i32.const 3)))
           (i32.load (global.get $XN)) (local.get $d))
-        (call $mv (global.get $E) (i32.load (global.get $XN)) (i32.load (global.get $LOGITS))))))
+        (call $mv (global.get $U) (i32.load (global.get $XN)) (i32.load (global.get $LOGITS))))))
 
   ;; back to the first n tokens. what's after them in the kv cache just gets written over
   (func (export "eng_rewind") (param $n i32)

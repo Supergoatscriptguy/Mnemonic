@@ -1,6 +1,7 @@
 ; the model on the cpu, one token at a time. same math as the gpu forward pass
 ; (model/model.asm): rmsnorm, qkv, rope, grouped-query attention over a kv cache,
-; the output projection, rmsnorm, swiglu, and the tied embedding for the logits.
+; the output projection, rmsnorm, swiglu, and the logits from the output table (the
+; embedding again, unless the model is untied).
 ; the matrices go through mv_run (kernels.asm), the rest is plain avx2 here.
 ; tokens that are known already go up to batch= at a time (eng_feed, eng_eval), and so can
 ; a few replies to the same prompt (lanes). pass does those, with eng_step's arithmetic in
@@ -13,6 +14,7 @@ bits 64
 
 section .rdata
 e_file   db "not a model file: ", 0
+e_cut    db "that model file is shorter than its header says: ", 0
 k_batch  db "batch", 0
 c_eps    dd 1e-5
 c_one    dd 1.0
@@ -120,9 +122,21 @@ eng_load:
     mov [eng+EN_BASE], rax
     mov [eng+EN_BYTES], rdx
     mov r12, rax
+    ; the magic and MF_U have to agree, see model.inc
+    mov rax, [r12+MF_MAGIC]
     mov rcx, MF_MAGIC_V
-    cmp [r12+MF_MAGIC], rcx
+    cmp rax, rcx
+    je .m1
+    mov rcx, MF_MAGIC2_V
+    cmp rax, rcx
     jne .bad
+    cmp qword [r12+MF_U], 0
+    je .bad
+    jmp .magic
+.m1:
+    cmp qword [r12+MF_U], 0
+    jne .bad
+.magic:
     mov rax, [r12+MF_L]
     mov [eng+EN_L], rax
     mov rax, [r12+MF_D]
@@ -168,6 +182,30 @@ eng_load:
     mov r8, [eng+EN_QT]
     call eng_mx
     mov rsi, rax
+    cmp qword [r12+MF_U], 0
+    jne .untied
+    mov rcx, [eng+EN_E+MX_Q]    ; tied, the same matrix
+    mov [eng+EN_U+MX_Q], rcx
+    mov rcx, [eng+EN_E+MX_S]
+    mov [eng+EN_U+MX_S], rcx
+    mov rcx, [eng+EN_E+MX_R]
+    mov [eng+EN_U+MX_R], rcx
+    mov rcx, [eng+EN_E+MX_C]
+    mov [eng+EN_U+MX_C], rcx
+    mov rcx, [eng+EN_E+MX_T]
+    mov [eng+EN_U+MX_T], rcx
+    jmp .tables
+.untied:
+    sub rax, r12
+    cmp rax, [r12+MF_U]
+    jne .bad
+    lea rdi, [eng+EN_U]
+    mov rcx, [eng+EN_V]
+    mov rdx, [eng+EN_D]
+    mov r8, [eng+EN_QT]
+    call eng_mx
+    mov rsi, rax
+.tables:
     mov rcx, [eng+EN_L]
     imul rcx, 4 * MX_SIZE
     mov r13, rsi
@@ -208,6 +246,14 @@ eng_load:
     jmp .layer
 .norms:
     mov [eng+EN_NORMS], rsi
+    ; nothing's been read past the header yet. the file has to get to the last of these
+    mov rax, [eng+EN_L]
+    lea rax, [rax*2+1]
+    imul rax, [eng+EN_D]
+    lea rax, [rsi+rax*4]
+    sub rax, r12
+    cmp rax, [eng+EN_BYTES]
+    ja .cut
 
     ; kv cache and working buffers
     mov rax, [eng+EN_L]
@@ -308,8 +354,12 @@ eng_load:
     pop rsi
     pop rbx
     ret
+.cut:
+    lea rcx, [e_cut]
+    jmp .no
 .bad:
     lea rcx, [e_file]
+.no:
     call print_z
     mov rcx, rbx
     call fatal
@@ -864,7 +914,7 @@ eng_step:
     mov r8, [eng+EN_XN]
     mov r9, [eng+EN_D]
     call rmsnorm
-    lea rcx, [eng+EN_E]
+    lea rcx, [eng+EN_U]
     mov rdx, [eng+EN_XN]
     mov r8, [eng+EN_LOGITS]
     call mv_run
@@ -1570,7 +1620,7 @@ pass:
     jb .layer
     cmp qword [wn], 0
     je .done
-    lea rdi, [eng+EN_E]
+    lea rdi, [eng+EN_U]
     EACH p_last, rdi, [wn]
     MM rdi, [pxn], [eng+EN_D], [wout], [eng+EN_V], [wn]
 .done:

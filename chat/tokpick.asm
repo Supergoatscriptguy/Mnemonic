@@ -1,12 +1,13 @@
-; which tokenizer an export goes with (gguf, quantize). a checkpoint notes its hash,
-; so the file that has it is the one. older ones note nothing and were all made with
-; tokenizer.bin, anything else for those needs forcetok=1
+; which tokenizer goes with an export (gguf, quantize) or with a model file (chat, pick).
+; a checkpoint notes its hash and the export copies it, so the file that has it is the
+; one. older ones note nothing and were all made with tokenizer.bin, exporting those
+; with anything else needs forcetok=1
 default rel
 bits 64
 %include "lib.inc"
 %include "tokenizer/tok.inc"
 
-global tok_pick
+global tok_pick, tok_model
 
 section .rdata
 k_tok    db "tok", 0
@@ -18,6 +19,9 @@ e_none   db "that checkpoint's tokenizer is neither datasets\tokenizer.bin nor t
 e_old    db "that checkpoint doesn't say which tokenizer it had, the old ones all had datasets\tokenizer.bin. "
          db "forcetok=1 takes this tok= anyway", 0
 
+section .data
+e_model  db "the model needs the tokenizer with hash "
+h_model  db "0000000000000000, neither datasets\tokenizer.bin nor tokenizer-v2.bin has it, pass it with tok=", 0
 section .text
 
 ; rcx = the checkpoint's CK_TOKHASH. rax = the tokenizer's path, for tok_load
@@ -57,6 +61,53 @@ tok_pick:
     lea rcx, [e_old]
     call fatal
 .auto:
+    mov rcx, rbx
+    call by_hash
+    mov rsi, rax
+    test rax, rax
+    jnz .ok
+    lea rcx, [e_none]
+    call fatal
+.ok:
+    mov rax, rsi
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx = a model file's MF_TOKHASH. rax = the tokenizer's path. tok= wins, the caller
+; checks that it's the right one
+tok_model:
+    push rbx
+    sub rsp, 32
+    mov rbx, rcx
+    lea rcx, [k_tok]
+    xor edx, edx
+    call cfg_str
+    test rax, rax
+    jnz .done
+    mov rcx, rbx
+    call by_hash
+    test rax, rax
+    jnz .done
+    lea rcx, [h_model]
+    mov rdx, rbx
+    mov r8d, 16
+    call fmt_hex
+    lea rcx, [e_model]
+    call fatal
+.done:
+    add rsp, 32
+    pop rbx
+    ret
+
+; rcx = a hash, 0 = none noted. rax = the tokenizer file that goes with it, or 0
+by_hash:
+    push rbx
+    push rsi
+    sub rsp, 40
+    mov rbx, rcx
     lea rsi, [d_tok]
     test rbx, rbx
     jz .ok
@@ -69,12 +120,10 @@ tok_pick:
     call hash_of
     cmp rax, rbx
     je .ok
-    lea rcx, [e_none]
-    call fatal
+    xor esi, esi
 .ok:
     mov rax, rsi
-    add rsp, 32
-    pop rdi
+    add rsp, 40
     pop rsi
     pop rbx
     ret

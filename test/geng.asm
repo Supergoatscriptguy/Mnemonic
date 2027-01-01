@@ -9,6 +9,8 @@
 ;  - many conversations at once (chat\gbatch.asm), coming and going, some with the same
 ;    prompt, against each one alone: the same tokens from the same logits, bit for bit.
 ;    kept ones that go on for turns and outgrow the context, and all the pages back at the end
+; then most of it again on a model with an output table of its own and embed_norm=1, whose
+; file has E's rows normalized
 ; test\gengreal does the real models
 ; uses: gpu\cuda gpu\kernels model\model chat\quant chat\kernels chat\engine chat\geng chat\gbatch
 default rel
@@ -110,6 +112,8 @@ hbuf     resq 1
 pos      resq NC
 who      resd TT * 2            ; the mix: conversation and position per row
 qf       resq 1                 ; a quantized file
+untied   resq 1                 ; this round's model has a U and embed_norm=1
+hraw     resq 1                 ; its params as the trainer has them
 x        resd 1024
 y        resd 1024
 
@@ -154,6 +158,35 @@ start:
     mov ecx, QT_Q4
     lea rdx, [m_q4]
     call t_quant
+
+    say "  untied, embed_norm", 13, 10
+    mov qword [untied], 1
+    call trainer
+    mov dword [gc_fast], 0
+    call t_f32
+    mov rax, [log16]
+    mov [want], rax
+    mov rax, [loss16]
+    mov [wloss], rax
+    say "  naive kernels", 13, 10
+    call t_bf
+    call t_cuts
+    say "  fast kernels", 13, 10
+    mov dword [gc_fast], 1
+    mov rax, [logf]
+    mov [want], rax
+    mov rax, [lossf]
+    mov [wloss], rax
+    call t_bf
+    call t_cuts
+    call t_batch
+    call t_keep
+    mov ecx, QT_Q8
+    lea rdx, [m_q8]
+    call t_quant
+    mov ecx, QT_Q4
+    lea rdx, [m_q4]
+    call t_quant
     jmp t_done
 
 ; the small model through the trainer: a model file of it, and its logits and losses for
@@ -172,6 +205,9 @@ trainer:
     mov qword [mdl+MD_T], TT
     mov qword [mdl+MD_B], NC
     mov qword [mdl+MD_NAIVE], 1
+    mov rax, [untied]
+    mov [mdl+MD_UNTIED], rax
+    mov [mdl+MD_ENORM], rax
     mov rax, __?float64?__(10000.0)
     mov [mdl+MD_ROPE], rax
     mov dword [mdl_fast], 0
@@ -219,6 +255,40 @@ trainer:
     inc rbx
     cmp rbx, [np]
     jb .n
+    ; the trainer keeps the params as they are
+    mov rcx, [np]
+    shl rcx, 2
+    call mem_alloc
+    mov [hraw], rax
+    push rsi
+    push rdi
+    lea rsi, [rdi+MF_SIZE]
+    mov rdi, rax
+    mov rcx, [np]
+    rep movsd
+    pop rdi
+    pop rsi
+    cmp qword [untied], 0
+    je .file
+    ; in the file U is named, and E's rows are normalized
+    mov rax, [mdl+MD_V]
+    imul rax, [mdl+MD_D]
+    lea rax, [rax*4+MF_SIZE]
+    mov [rdi+MF_U], rax
+    mov rax, MF_MAGIC2_V
+    mov [rdi+MF_MAGIC], rax
+    xor ebx, ebx
+.en:
+    mov rax, rbx
+    imul rax, [mdl+MD_D]
+    lea rcx, [rdi+rax*4+MF_SIZE]
+    mov r8, rcx
+    mov rdx, [mdl+MD_D]
+    call enorm_row
+    inc rbx
+    cmp rbx, [mdl+MD_V]
+    jb .en
+.file:
     mov rcx, rdi
     mov rdx, [np]
     lea rdx, [rdx*4+MF_SIZE]
@@ -286,8 +356,7 @@ fwd:
     sub rsp, 32
     mov rbx, rcx
     mov rcx, [d_params]
-    mov rdx, [hp]
-    add rdx, MF_SIZE
+    mov rdx, [hraw]
     mov r8, [np]
     shl r8, 2
     call gpu_up
@@ -1102,28 +1171,32 @@ t_bf:
     mov edx, TT
     xor r8d, r8d
     call gc_open
-    ; the weights: E and the matrices are the trainer's first NDEC params
-    mov rcx, [mdl+MD_NDEC]
-    shl rcx, 2
+    ; the weights: the head's table and the matrices are the trainer's NDEC params,
+    ; without the E that only embeds when there's a U (r12 of them)
+    mov r12, [mdl+MD_V]
+    imul r12, [mdl+MD_D]
+    neg r12
+    add r12, [mdl+MD_LOFF]
+    mov r13, [mdl+MD_NDEC]
+    sub r13, r12
+    lea rcx, [r13*4]
     call mem_alloc
     mov rsi, rax
-    mov rcx, [mdl+MD_NDEC]
-    shl rcx, 2
+    lea rcx, [r13*4]
     call mem_alloc
     mov rdi, rax
     mov rcx, rsi
     mov rdx, [gc_w]
-    mov r8, [mdl+MD_NDEC]
-    add r8, r8
+    lea r8, [r13*2]
     call gpu_down
     mov rcx, rdi
     mov rdx, [d_bf]
-    mov r8, [mdl+MD_NDEC]
-    add r8, r8
+    lea rdx, [rdx+r12*2]
+    lea r8, [r13*2]
     call gpu_down
     mov rcx, rsi
     mov rdx, rdi
-    mov r8, [mdl+MD_NDEC]
+    mov r8, r13
     shr r8, 1
     call diff
     same "the weights on the card are the trainer's bf16 ones"
@@ -2174,6 +2247,16 @@ t_quant:
     mov ebx, VV
     mov r12d, 256
     call .mat
+    cmp qword [untied], 0
+    je .oneT
+    mov rax, rdi
+    mov rcx, [qf]
+    sub rax, rcx
+    mov [rcx+MF_U], rax
+    mov ebx, VV
+    mov r12d, 256
+    call .mat
+.oneT:
     mov r14d, 2
 .l:
     mov ebx, 512
@@ -2208,14 +2291,61 @@ t_quant:
     mov rdi, rax
     mov rcx, rax
     mov rdx, [gc_w]
-    mov r8, [mdl+MD_NDEC]
+    mov r8, [mdl+MD_V]
+    imul r8, [mdl+MD_D]
+    sub r8, [mdl+MD_LOFF]
+    add r8, [mdl+MD_NDEC]       ; the same without an E beside U
     shl r8, 2
     call gpu_down
     call gc_close
     mov dword [gc_f32], 0
-    lea rsi, [eng+EN_E]
+    lea rsi, [eng+EN_U]         ; E again when tied
     xor r14d, r14d
 .m:
+    call .cols
+    add rsi, MX_SIZE
+    test r14d, r14d
+    jnz .mn
+    mov rsi, [eng+EN_LAYERS]    ; E isn't in there
+.mn:
+    inc r14d
+    cmp r14d, 9
+    jb .m
+    cmp qword [untied], 0
+    je .all
+    ; and E, which has a buffer of its own then. rdi has just that much room left
+    mov dword [gc_f32], 1
+    mov ecx, 1
+    mov edx, 16
+    xor r8d, r8d
+    call gc_open
+    mov rcx, rdi
+    mov rdx, [gc_e]
+    mov r8d, VV * 256 * 4
+    call gpu_down
+    call gc_close
+    mov dword [gc_f32], 0
+    lea rsi, [eng+EN_E]
+    call .cols
+.all:
+    lea rcx, [rsp+48]
+    mov rdx, [rsp+72]
+    movsd xmm1, [c_qtol]
+    call within
+    add rsp, 80
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rsi = the cpu's matrix, rdi = the card's copy of it, moved past. every column of the two,
+; into worst's pair in the caller's frame
+.cols:
+    sub rsp, 40
     xor ebx, ebx                ; column
 .c:
     lea rax, [x]
@@ -2241,7 +2371,7 @@ t_quant:
     lea rcx, [tbuf2]
     lea rdx, [y]
     mov r8, [rsi+MX_R]
-    lea r9, [rsp+48]
+    lea r9, [rsp+48+48]
     call worst
     inc rbx
     cmp rbx, [rsi+MX_C]
@@ -2249,26 +2379,7 @@ t_quant:
     mov rax, [rsi+MX_R]
     imul rax, [rsi+MX_C]
     lea rdi, [rdi+rax*4]
-    add rsi, MX_SIZE
-    test r14d, r14d
-    jnz .mn
-    mov rsi, [eng+EN_LAYERS]    ; E isn't in there
-.mn:
-    inc r14d
-    cmp r14d, 9
-    jb .m
-    lea rcx, [rsp+48]
-    mov rdx, [rsp+72]
-    movsd xmm1, [c_qtol]
-    call within
-    add rsp, 80
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rdi
-    pop rsi
-    pop rbx
+    add rsp, 40
     ret
 
 ; ebx x r12d floats at rsi to rdi in that type, both move on. the type is in the

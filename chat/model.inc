@@ -1,7 +1,7 @@
 ; cpu inference: the model file, the matrices in memory, the engine.
 ; include after lib.inc
 
-extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec, qx_step
+extern mf_size, q8_row, q4_row, q4_row_fit, qx_vec, qx_step, enorm_row
 extern kern_pick, kern_set, kern_name, mv_run, mm_put, mm_run, exp8
 extern eng_load, eng_reset, eng_step, eng_nll, eng, eng_mx, msg_fit
 extern eng_feed, eng_eval, eng_batch, eng_blog
@@ -10,14 +10,20 @@ extern samp_pick, samp_penalize, samp_temp, samp_topp, samp_rep, samp_from, pen_
 
 ; model file: this header, then the tensors, each starting on 64 bytes:
 ;   E [V][D]                                  (tied: input embedding and output)
+;   U [V][D]                                  only untied: the output, E is just the input then
 ;   per layer: Wqkv [QKV][D], Wo [D][QD], W13 [2F][D], W2 [D][F]
 ;   the norm weights, f32: n1, n2 for every layer, then the final one
+; MF_U says which: 0 = tied, else U's offset from the start of the file (it's right
+; behind E). a file with a U is MNMODEL2, so programs from before there was one turn
+; it down instead of reading U as a layer. MNMODEL1 files are tied. a model trained with embed_norm=1 has E's rows normalized already, so a
+; lookup is all an engine does with them
 ; a matrix is stored by type:
 ;   QT_F32: f32 [rows][cols]
 ;   QT_Q8:  int8 [rows][cols], then f32 scale per row
 ;   QT_Q4:  per group of 32 along a row, 16 bytes: byte j = (q_j+8) | (q_{j+16}+8) << 4,
 ;           then f32 scale per group ([rows][cols/32])
 MF_MAGIC_V equ 'MNMODEL1'
+MF_MAGIC2_V equ 'MNMODEL2'        ; has a U
 MF_MAGIC   equ 0
 MF_L       equ 8
 MF_D       equ 16
@@ -30,6 +36,7 @@ MF_T       equ 64
 MF_ROPE    equ 72               ; f64
 MF_QT      equ 80
 MF_TOKHASH equ 88
+MF_U       equ 96
 MF_SIZE    equ 4096
 
 QT_F32     equ 0
@@ -82,4 +89,5 @@ EN_BASE    equ 272              ; the mapped file
 EN_TMP     equ 280              ; a matrix output that gets added into x [D]
 EN_PROBS   equ 288              ; sampling [V]
 EN_BYTES   equ 296              ; file size
-EN_SIZE    equ 304
+EN_U       equ 304              ; MX_SIZE, what the logits come from: U, or E again
+EN_SIZE    equ 344

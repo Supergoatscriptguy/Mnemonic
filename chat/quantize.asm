@@ -1,7 +1,8 @@
 ; quantize checkpoint.ckpt out.mnm [q8|q4|f32] [rope_base=10000] [tok=...] [forcetok=1] [fit=0]
 ; a training checkpoint -> a model file for the cpu (chat/model.inc): the f32
 ; weights, int8 with a scale per row, or int4 with a scale per group of 32.
-; the norm weights stay f32. int4 scales are searched for (q4_row_fit), fit=0 gives the
+; an untied=1 run has an output table too, and embed_norm=1's embedding rows are
+; written normalized. the norm weights stay f32. int4 scales are searched for (q4_row_fit), fit=0 gives the
 ; old max/7 ones (q4_row)
 ; uses: chat\quant chat\tokpick tokenizer\tok tokenizer\pretok
 default rel
@@ -26,7 +27,7 @@ align 8
 c_rope   dq 10000.0
 c_mb     dq 9.5367431640625e-07
 
-e_tables db "that checkpoint has untied=1 or embed_norm=1, which quantize can't read yet", 0
+e_tables db "that checkpoint has embed_norm=1 without untied=1, the trainer never writes that", 0
 
 section .bss
 alignb 8
@@ -91,12 +92,14 @@ start:
     mov rcx, CK_MAGIC_V
     cmp [rax+CK_MAGIC], rcx
     jne .badck
-    mov rcx, [rax+CK_UNTIED]
-    or rcx, [rax+CK_ENORM]
-    jz .oldtab
+    ; with a tied table the normalised rows would be the output layer too
+    cmp qword [rax+CK_ENORM], 0
+    je .flags
+    cmp qword [rax+CK_UNTIED], 0
+    jne .flags
     lea rcx, [e_tables]
     call fatal
-.oldtab:
+.flags:
     mov rcx, [rax+CK_L]
     mov [L], rcx
     mov rcx, [rax+CK_D]
@@ -139,6 +142,17 @@ start:
     mov [hdr+MF_T], rax
     mov rax, [qt]
     mov [hdr+MF_QT], rax
+    cmp qword [rbx+CK_UNTIED], 0
+    je .onetab
+    mov rcx, [V]
+    mov rdx, [D]
+    mov r8, [qt]
+    call mf_size
+    add rax, MF_SIZE
+    mov [hdr+MF_U], rax         ; U goes right behind E
+    mov rax, MF_MAGIC2_V
+    mov [hdr+MF_MAGIC], rax
+.onetab:
     lea rcx, [k_rope]
     movsd xmm1, [c_rope]
     call cfg_float
@@ -177,9 +191,25 @@ start:
     mov r8d, MF_SIZE
     call out
 
-    ; the embedding, then every layer's four matrices, then the norms
+    ; the embedding (and U), then every layer's four matrices, then the norms
     mov rsi, [ck]
     add rsi, CK_SIZE            ; f32 params
+    mov rcx, rsi
+    mov rax, [ck]
+    cmp qword [rax+CK_ENORM], 0
+    je .emb
+    call normed
+    mov rcx, rax
+.emb:
+    mov rdx, [V]
+    mov r8, [D]
+    call mat
+    mov rax, [V]
+    imul rax, [D]
+    lea rsi, [rsi+rax*4]
+    mov rax, [ck]
+    cmp qword [rax+CK_UNTIED], 0
+    je .layers
     mov rcx, rsi
     mov rdx, [V]
     mov r8, [D]
@@ -187,6 +217,7 @@ start:
     mov rax, [V]
     imul rax, [D]
     lea rsi, [rsi+rax*4]
+.layers:
     xor edi, edi
 .layer:
     cmp rdi, [L]
@@ -270,6 +301,33 @@ out:
     call fatal
 .ok:
     add rsp, 40
+    ret
+
+; rsi = the embedding. rax = a copy with every row normalized
+normed:
+    push rbx
+    push rdi
+    sub rsp, 40
+    mov rcx, [V]
+    imul rcx, [D]
+    shl rcx, 2
+    call mem_alloc
+    mov rdi, rax
+    xor ebx, ebx
+.r:
+    mov rax, rbx
+    imul rax, [D]
+    lea rcx, [rsi+rax*4]
+    lea r8, [rdi+rax*4]
+    mov rdx, [D]
+    call enorm_row
+    inc rbx
+    cmp rbx, [V]
+    jb .r
+    mov rax, rdi
+    add rsp, 40
+    pop rdi
+    pop rbx
     ret
 
 ; rcx = f32 matrix, rdx = rows, r8 = cols. writes it in the chosen type

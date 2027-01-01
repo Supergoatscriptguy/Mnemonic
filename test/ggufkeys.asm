@@ -5,12 +5,14 @@
 ; then the two tables. `ggufkeys make` turns the same checkpoint into an untied=1
 ; embed_norm=1 one (U = -E, so the two can't be mistaken for each other), test.bat
 ; exports that and the plain one, and the tensors get compared here
+; uses: chat\quant
 default rel
 bits 64
 %include "lib.inc"
 %include "tokenizer/tok.inc"
 %include "train/train.inc"
 %include "test/check.inc"
+%include "chat/model.inc"
 
 NKEYS equ 5
 TY_F32  equ 0
@@ -52,7 +54,8 @@ m_rows   db "untied: every token_embd row is E_i / sqrt(mean(E_i^2) + 1e-5)", 0
 m_rest   db "untied: the same other tensors as the tied export", 0
 m_q4     db "untied q4_0: both tables q8_0, d x vocab", 0
 c_eps    dq 1e-5
-c_rtol   dq 2.0e-7              ; a float's rounding and a bit
+c_rtol   dq 2.0e-6              ; the trainer's f32 sum is off by some ulps
+m_bits   db "untied: and they're enorm_row's bits, the trainer kernel's arithmetic", 0
 align 8
 keys     dq k_bos, k_eos, k_eot, k_eom, k_toks
 names    dq m_bos, m_eos, m_eot, m_eom, m_toks
@@ -344,6 +347,40 @@ tables:
 .rows:
     mov ecx, ebx
     lea rdx, [m_rows]
+    call t_ok
+
+    xor ebx, ebx
+    lea rcx, [ggu]
+    lea rdx, [n_embd]
+    call gg_get
+    test rax, rax
+    jz .bits
+    mov rdi, rax
+    mov rsi, [E]
+    mov rcx, [D]
+    shl rcx, 2
+    call mem_alloc
+    mov r13, rax
+    mov r12, [V]
+.bit:
+    mov rcx, rsi
+    mov rdx, [D]
+    mov r8, r13
+    call enorm_row
+    mov rcx, [D]
+    push rsi
+    mov rsi, r13
+    repe cmpsd                  ; rdi ends up on the next row
+    pop rsi
+    jne .bits
+    mov rax, [D]
+    lea rsi, [rsi+rax*4]
+    dec r12
+    jnz .bit
+    mov ebx, 1
+.bits:
+    mov ecx, ebx
+    lea rdx, [m_bits]
     call t_ok
 
     ; every tensor of the tied file but the table, byte for byte, and one extra

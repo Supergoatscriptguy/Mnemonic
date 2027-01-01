@@ -500,9 +500,8 @@ m_flags  db "the header says untied and embed norm (offsets 176, 192)", 0
 m_ubg    db "untied: background saves write the foreground writer's bytes", 0
 m_uread  db "eval=1 reads it", 0
 m_ugen   db "gen= samples from it", 0
-m_uq     db "quantize refuses it", 0
+m_uq     db "quantize takes it", 0
 m_ug     db "gguf exports it", 0
-m_unof   db "and quantize wrote no file", 0
 c_e3     dd 1.0e3
 c_r1e    dd 2.0e-4
 c_r1u    dd 4.0e-5
@@ -2264,7 +2263,7 @@ untied:
     call file_delete
     lea rcx, [u_gguf]
     call file_delete
-    exits_with u_q, 1, m_uq
+    exits_with u_q, 0, m_uq
     exits_with u_g, 0, m_ug
     lea rcx, [pat_un]
     call wipe
@@ -2272,12 +2271,19 @@ untied:
     call run
     cmp eax, 2
     check e, "5 steps untied without the norm"
-    exits_with u_q2, 1, m_uq
+    lea rcx, [u_mnm]
+    call file_delete
+    lea rcx, [u_gguf]
+    call file_delete
+    exits_with u_q2, 0, m_uq
     exits_with u_g2, 0, m_ug
     lea rcx, [u_mnm]
     call file_exists
-    test eax, eax
-    check z, "and quantize wrote no file"
+    mov ebx, eax
+    lea rcx, [u_gguf]
+    call file_exists
+    test eax, ebx
+    check nz, "and both wrote a file"
     ; refusals, each from no checkpoint of restest_j's
     lea rbx, [urefuse]
 .f:

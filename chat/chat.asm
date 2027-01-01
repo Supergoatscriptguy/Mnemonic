@@ -11,7 +11,7 @@
 ; /reset starts over, /quit (or ctrl+z) leaves, ctrl+c stops a reply (before its first
 ; word it takes your message back). a reply that stopped early ends in " ...". a paste
 ; of several lines is one message, and a /reset or /quit in it is just text
-; uses: chat\quant chat\kernels chat\engine chat\geng gpu\cuda gpu\kernels tokenizer\tok tokenizer\pretok
+; uses: chat\quant chat\kernels chat\engine chat\tokpick chat\geng gpu\cuda gpu\kernels tokenizer\tok tokenizer\pretok
 default rel
 bits 64
 %include "lib.inc"
@@ -19,7 +19,7 @@ bits 64
 %include "chat/model.inc"
 %include "chat/geng.inc"
 
-extern ExitProcess, GetActiveProcessorCount, con_cut, gpu_name
+extern ExitProcess, GetActiveProcessorCount, con_cut, gpu_name, tok_model
 
 MAXLINE equ 16384
 RESERVE equ 512                 ; room kept for a reply. 95% of the training ones are shorter
@@ -27,7 +27,6 @@ PENWIN  equ 64                  ; rep= looks this far back in the reply, a power
 
 section .rdata
 k_model  db "model", 0
-k_tok    db "tok", 0
 k_temp   db "temp", 0
 k_topp   db "top_p", 0
 k_max    db "max", 0
@@ -37,7 +36,6 @@ k_seed   db "seed", 0
 k_eval   db "eval", 0
 k_rows   db "rows", 0
 d_model  db "models\mnemonic-755m-q8.mnm", 0
-d_tok    db "datasets\tokenizer.bin", 0
 s_qt     db "f32", 0, 0, 0, 0, 0, "int8", 0, 0, 0, 0, "int4", 0
 e_tok    db "can't load the tokenizer", 0
 e_hash   db "the model was made with a different tokenizer", 0
@@ -95,9 +93,13 @@ start:
     call cfg_int
     mov ecx, eax
     call pool_init
-    lea rcx, [k_tok]
-    lea rdx, [d_tok]
+    lea rcx, [k_model]
+    lea rdx, [d_model]
     call cfg_str
+    mov rcx, rax
+    call eng_load
+    mov rcx, [eng+EN_TOKHASH]   ; the model says which tokenizer it wants
+    call tok_model
     mov rcx, rax
     call tok_load
     test eax, eax
@@ -107,11 +109,6 @@ start:
 .tok:
     call tok_cache_new
     mov [tctx], rax
-    lea rcx, [k_model]
-    lea rdx, [d_model]
-    call cfg_str
-    mov rcx, rax
-    call eng_load
     mov rax, [eng+EN_TOKHASH]
     test rax, rax
     jz .hashok                  ; (test models have none)
@@ -219,9 +216,14 @@ banner:
 ; prints the parameter count in millions
 params:
     sub rsp, 40
-    ; embedding + layers * (qkv + o + 2 ffn + ffn) * d, the norms are noise
+    ; tables + layers * (qkv + o + 2 ffn + ffn) * d, the norms are noise
     mov rax, [eng+EN_V]
     imul rax, [eng+EN_D]
+    mov rcx, [eng+EN_U+MX_Q]
+    cmp rcx, [eng+EN_E+MX_Q]
+    je .one
+    add rax, rax
+.one:
     mov rcx, [eng+EN_QKV]
     add rcx, [eng+EN_QD]
     mov rdx, [eng+EN_F]

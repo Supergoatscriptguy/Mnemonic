@@ -92,6 +92,10 @@ ckp      resq 1                 ; the checkpoint's params
 hpar     resq 1
 hids     resq 1
 xkeep    resq 1
+untied   resq 1                 ; from the checkpoint
+enorm    resq 1
+vd       resq 1                 ; numbers in a table
+loff     resq 1
 mb       resb MB_SIZE
 
 section .text
@@ -417,7 +421,7 @@ make:
 floor_:
     push rbx
     mov r8, [eng+EN_XN]
-    mov r9, [eng+EN_E+MX_Q]
+    mov r9, [eng+EN_U+MX_Q]
     xorpd xmm0, xmm0
     xor ebx, ebx
 .v:
@@ -850,13 +854,56 @@ trainer:
     mov rcx, [eng+EN_T]
     cmp [rax+CK_T], rcx
     jne .bad
-    mov rcx, [rax+CK_NP]
+    mov rcx, [rax+CK_UNTIED]
+    mov [untied], rcx
+    mov rcx, [rax+CK_ENORM]
+    mov [enorm], rcx
+    mov rcx, [eng+EN_V]
+    imul rcx, [eng+EN_D]
+    mov [vd], rcx
+    mov rdx, [untied]
+    imul rdx, rcx
+    add rdx, rcx
+    mov [loff], rdx             ; where the layers start: after E, or after E and U
+    mov rbx, [rax+CK_NP]
     add rax, CK_SIZE
     mov [ckp], rax
-    ; the model file is this checkpoint's?
+    ; the model file is this checkpoint's? with embed_norm=1 E's rows are normalized in it
     mov rsi, rax
     mov rdi, [eng+EN_BASE]
     add rdi, MF_SIZE
+    cmp qword [enorm], 0
+    je .all
+    mov rcx, [eng+EN_D]
+    shl rcx, 2
+    call mem_alloc
+    mov r12, rax
+    xor r13d, r13d
+    xor r14d, r14d              ; rows that are something else
+.er:
+    mov rcx, rsi
+    mov rdx, [eng+EN_D]
+    mov r8, r12
+    call enorm_row
+    push rsi
+    mov rsi, r12
+    mov rcx, [eng+EN_D]
+    repe cmpsd                  ; rdi moves on with it
+    pop rsi
+    je .es
+    inc r14d
+    lea rdi, [rdi+rcx*4]
+.es:
+    mov rax, [eng+EN_D]
+    lea rsi, [rsi+rax*4]
+    inc r13
+    cmp r13, [eng+EN_V]
+    jb .er
+    sub rbx, [vd]
+    test r14d, r14d
+    check z, "the model file's E is the checkpoint's, normalized"
+.all:
+    mov rcx, rbx
     repe cmpsd
     check e, "the model file has the checkpoint's weights"
 
@@ -896,6 +943,10 @@ trainer:
     mov rax, [eng+EN_BASE]
     mov rax, [rax+MF_ROPE]
     mov [mdl+MD_ROPE], rax
+    mov rax, [untied]
+    mov [mdl+MD_UNTIED], rax
+    mov rax, [enorm]
+    mov [mdl+MD_ENORM], rax
     mov dword [mdl_fast], 1     ; room for both kinds
     mov dword [mdl_adam16], 1
     mov ecx, 2
@@ -906,9 +957,8 @@ trainer:
     mov [hpar], rax
     mov rdi, rax
     mov rsi, [ckp]
-    mov rcx, [eng+EN_V]
-    imul rcx, [eng+EN_D]
-    rep movsd                   ; E
+    mov rcx, [loff]
+    rep movsd                   ; E, and U
     mov r12, rdi                ; where the layer goes
     mov rcx, [eng+EN_T]
     lea rcx, [rcx*2+2]
@@ -1053,8 +1103,7 @@ trainer:
 .l:
     ; the layer's matrices, its two norms, the final norm
     mov rdi, r12
-    mov rsi, [eng+EN_V]
-    imul rsi, [eng+EN_D]
+    mov rsi, [loff]
     mov rcx, [mdl+MD_LSIZE]
     mov rax, rcx
     imul rax, rbx
@@ -1064,9 +1113,7 @@ trainer:
     rep movsd
     mov rax, [mdl+MD_LSIZE]
     imul rax, [eng+EN_L]
-    mov rcx, [eng+EN_V]
-    imul rcx, [eng+EN_D]
-    add rax, rcx
+    add rax, [loff]
     shl rax, 2
     add rax, [ckp]              ; the norms
     mov rcx, [eng+EN_D]
@@ -1096,6 +1143,11 @@ trainer:
     CU cuMemcpyDtoD
     mov rdx, [hids]
 .tok:
+    ; only what comes out of embed gets normalized, not what a layer left
+    xor eax, eax
+    test ebx, ebx
+    cmovz rax, [enorm]
+    mov [mdl+MD_ENORM], rax
     mov rcx, [mb+MB_TOK]
     mov r8, [eng+EN_T]
     add r8, r8
