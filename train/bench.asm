@@ -1,9 +1,10 @@
-; bench <checkpoint> [fp8=1]
+; bench <checkpoint> [fp8=1] [tok=] [forcetok=1]
 ; multiple choice benchmarks on a checkpoint: every choice is scored by the model's
 ; loss on its tokens after the question, and the lowest one is the answer. acc takes
 ; the total loss, acc_norm the loss per byte of the choice (the usual two). the files
-; are the public parquet ones, in datasets\bench (missing ones get skipped)
-; uses: gpu\cuda gpu\kernels model\model train\ckpt tokenizer\tok tokenizer\pretok data\parquet data\snappy data\zstd
+; are the public parquet ones, in datasets\bench (missing ones get skipped). the
+; tokenizer is the one the checkpoint's hash names, like the exports
+; uses: gpu\cuda gpu\kernels model\model train\ckpt chat\tokpick tokenizer\tok tokenizer\pretok data\parquet data\snappy data\zstd
 default rel
 bits 64
 %include "lib.inc"
@@ -13,7 +14,7 @@ bits 64
 %include "train/train.inc"
 %include "data/parquet.inc"
 
-extern ExitProcess
+extern ExitProcess, tok_pick
 
 ROWT    equ 512                 ; tokens per scored row
 MAXSEQ  equ 1 << 16
@@ -35,12 +36,11 @@ K_SCIQ  equ 2
 NCOLS   equ 6
 
 section .rdata
-usage    db "usage: bench <checkpoint> [fp8=1]", 13, 10, 0
+usage    db "usage: bench <checkpoint> [fp8=1] [tok=]", 13, 10, 0
 e_hdr    db "can't read that checkpoint", 0
-e_tok    db "can't load datasets\tokenizer.bin", 0
+e_tok    db "can't load the tokenizer", 0
 e_col    db "missing column: ", 0
 e_full   db "too many sequences", 0
-d_tok    db "datasets\tokenizer.bin", 0
 n_arce   db "arc_easy", 0
 p_arce   db "datasets\bench\arc_easy.parquet", 0
 n_arcc   db "arc_challenge", 0
@@ -138,13 +138,20 @@ start:
     mov [ckpath], rax
     call cfg_args
     call setup_model
-    lea rcx, [d_tok]
+    mov rcx, [hdr+CK_TOKHASH]
+    call tok_pick
+    mov rsi, rax
+    mov rcx, rax
     call tok_load
     test eax, eax
     jnz .tok
     lea rcx, [e_tok]
     call fatal
 .tok:
+    say "  tokenizer "
+    mov rcx, rsi
+    call print_z
+    say 13, 10
     call tok_cache_new
     mov [tctx], rax
     call buffers
